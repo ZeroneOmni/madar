@@ -77,6 +77,8 @@ export async function routerFixture(
   const sessions: Record<string, string>[] = [];
   const clock = { date: "nov/24/2026", time: "08:39:07" };
   const ssh = { name: "ssh", port: "22", disabled: "false" };
+  // Off unless a test serves FTP, so copies go over SFTP as on a router with FTP disabled.
+  const ftp = { name: "ftp", port: "21", disabled: "true" };
   const sockets = new Set<NodeNet.Socket>();
   const commands: readonly string[][] = [];
   let sequence = initial;
@@ -135,7 +137,7 @@ export async function routerFixture(
           row({ version: options.version ?? "6.48.4" });
         else if (command === "/system/clock/print") row(clock);
         else if (command === "/ip/service/print") {
-          if (matches(ssh)) row(ssh);
+          for (const service of [ftp, ssh]) if (matches(service)) row(service);
         } else if (command === "/tool/user-manager/database/print")
           row({ "db-path": "user-manager" });
         else if (command === "/tool/user-manager/customer/print") row({ login: "admin" });
@@ -228,8 +230,9 @@ export async function routerFixture(
     links,
     sessions,
     clock,
-    /** The SSH service row of `/ip/service`. */
+    /** The SSH and FTP service rows of `/ip/service`. */
     ssh,
+    ftp,
     dropAfter: (command: string) => {
       drop = command;
     },

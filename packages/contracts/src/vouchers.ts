@@ -435,9 +435,9 @@ export const RouterDatabaseFailureReason = Schema.Literals([
 ]);
 export type RouterDatabaseFailureReason = typeof RouterDatabaseFailureReason.Type;
 /**
- * Why a copy did not read a voucher. "*-moved": its package counters add up to more than its
- * lifetime counters, as when a copy mixes moments of a busy router. "ambiguous": its name matches
- * more than one account. "changed-during-copy": Madar changed it while the copy ran.
+ * Why a copy did not read a voucher. "ambiguous": its name matches more than one account.
+ * "changed-during-copy": Madar changed it while the copy ran. Copies no longer report "*-moved";
+ * the literals stay so records saved by earlier versions still decode.
  */
 export const RouterDatabaseSkipReason = Schema.Literals([
   "download-moved",
@@ -458,6 +458,12 @@ export const RouterDatabaseSkipCounts = Schema.Array(
   Schema.Struct({ reason: RouterDatabaseSkipReason, count: Integer }),
 );
 export const RouterDatabaseTrigger = Schema.Literals(["first", "automatic", "manual"]);
+/** How a copy reached the router's file. Madar tries FTP first and falls back to SFTP. */
+export const RouterDatabaseTransport = Schema.Literals(["ftp", "sftp"]);
+export type RouterDatabaseTransport = typeof RouterDatabaseTransport.Type;
+/** Why a copy used SFTP: the router's ftp service is disabled, or FTP did not work. */
+export const RouterDatabaseFtpFallback = Schema.Literals(["off", "failed"]);
+export type RouterDatabaseFtpFallback = typeof RouterDatabaseFtpFallback.Type;
 export type RouterDatabaseTrigger = typeof RouterDatabaseTrigger.Type;
 export const RouterDatabaseStatus = Schema.Struct({
   job: Schema.NullOr(
@@ -515,6 +521,10 @@ export const RouterDatabaseStatus = Schema.Struct({
   hostKey: Schema.NullOr(Schema.String),
   /** The new key the router presented when it no longer matched. */
   offeredHostKey: Schema.NullOr(Schema.String),
+  /** How the last copy that reached the file got there; null before any. */
+  transport: Schema.NullOr(RouterDatabaseTransport),
+  /** Set when that copy fell back to SFTP. */
+  ftpFallback: Schema.NullOr(RouterDatabaseFtpFallback),
 });
 export type RouterDatabaseStatus = typeof RouterDatabaseStatus.Type;
 /** Copies are per router; a customer narrows the status to that customer's last copy. */

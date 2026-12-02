@@ -444,6 +444,17 @@ export const voucherArabic = {
   "Not copied yet. Madar copies it when it first connects to a router.":
     "لم تُنسخ بعد. ينسخها مدار عند أول اتصال بالراوتر.",
   "Router database": "قاعدة بيانات الراوتر",
+  "FTP is off on this router, so Madar copied its database over SFTP.":
+    "خدمة FTP متوقفة على هذا الراوتر، لذا نسخ مدار قاعدة بياناته عبر SFTP.",
+  "FTP did not work on this router, so Madar copied its database over SFTP.":
+    "لم تعمل خدمة FTP على هذا الراوتر، لذا نسخ مدار قاعدة بياناته عبر SFTP.",
+  "Turn FTP on to copy in seconds instead of minutes on RouterOS 6, with fewer usage counters changing mid-copy. Madar tries FTP first on every copy.":
+    "فعّل FTP ليتم النسخ في ثوانٍ بدل دقائق على RouterOS 6، مع تغيّر عدد أقل من عدّادات الاستهلاك أثناء النسخ. يجرّب مدار FTP أولًا في كل نسخة.",
+  "In WinBox:": "في WinBox:",
+  "enable the ftp service.": "فعّل خدمة ftp.",
+  "give the router account's group the ftp policy.": "امنح مجموعة حساب الراوتر صلاحية ftp.",
+  "If both are set, check that no firewall rule blocks FTP to the router.":
+    "إن كان كلاهما مضبوطًا، فتأكد من أن قواعد الجدار الناري لا تحظر FTP إلى الراوتر.",
   "Update now": "تحديث الآن",
   "Automatic copies are paused until this is fixed.": "أُوقف النسخ التلقائي إلى أن تُعالَج المشكلة.",
   "Madar tries again automatically after {time}.": "سيحاول مدار مجددًا تلقائيًا بعد {time}.",

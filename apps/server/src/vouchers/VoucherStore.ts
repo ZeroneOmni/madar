@@ -13,6 +13,8 @@ import {
   VoucherFailure,
   RouterDatabaseSkipCounts,
   type RouterDatabaseSkipReason,
+  RouterDatabaseFtpFallback,
+  RouterDatabaseTransport,
   type Voucher,
   type VoucherCatalog,
   type VoucherQuery,
@@ -96,6 +98,8 @@ export interface DatabaseState {
   readonly retryAt: string | null;
   readonly hostKey: string | null;
   readonly offeredHostKey: string | null;
+  readonly transport: RouterDatabaseTransport | null;
+  readonly ftpFallback: RouterDatabaseFtpFallback | null;
 }
 type SkipCounts = typeof RouterDatabaseSkipCounts.Type;
 /** Every cached voucher of the customer is in exactly one of matched, kept and skipped. */
@@ -134,6 +138,8 @@ const apiIdNumber = (id: string) => {
   const match = /^\*([0-9a-f]{1,13})$/i.exec(id);
   return match ? Number.parseInt(match[1]!, 16) : null;
 };
+const isTransport = Schema.is(RouterDatabaseTransport);
+const isFtpFallback = Schema.is(RouterDatabaseFtpFallback);
 /** Snapshot rows are written in pages of this size inside the publishing transaction. */
 const WRITE_BATCH = 500;
 /** A macrotask turn: lets worker replies and other I/O run between pages of synchronous SQL. */
@@ -1442,11 +1448,18 @@ const make = Effect.gen(function* () {
         accepted_at AS "acceptedAt", accepted_busy AS "acceptedBusy", fingerprint,
         failure_stage AS "failureStage", failure_reason AS "failureReason",
         failure_detail AS "failureDetail", failed_at AS "failedAt",
-        paused, retry_at AS "retryAt", host_key AS "hostKey", offered_host_key AS "offeredHostKey"
+        paused, retry_at AS "retryAt", host_key AS "hostKey", offered_host_key AS "offeredHostKey",
+        transport, ftp_fallback AS "ftpFallback"
       FROM voucher_db_routers WHERE router_key = ${key}`;
     const row = rows[0];
     return row
-      ? { ...row, paused: Boolean(row.paused), acceptedBusy: Boolean(row.acceptedBusy) }
+      ? {
+          ...row,
+          paused: Boolean(row.paused),
+          acceptedBusy: Boolean(row.acceptedBusy),
+          transport: isTransport(row.transport) ? row.transport : null,
+          ftpFallback: isFtpFallback(row.ftpFallback) ? row.ftpFallback : null,
+        }
       : null;
   }, Effect.mapError(storageError));
 
@@ -1470,6 +1483,8 @@ const make = Effect.gen(function* () {
       retry_at: state.retryAt,
       host_key: state.hostKey,
       offered_host_key: state.offeredHostKey,
+      transport: state.transport,
+      ftp_fallback: state.ftpFallback,
     })}`;
   }, Effect.mapError(storageError));
 

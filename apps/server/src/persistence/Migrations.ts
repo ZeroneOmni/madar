@@ -8,6 +8,7 @@ import VoucherAssignmentSnapshots from "./Migrations/005_VoucherAssignmentSnapsh
 import VoucherCopyTiming from "./Migrations/006_VoucherCopyTiming.ts";
 import VoucherOnlyPackage from "./Migrations/007_VoucherOnlyPackage.ts";
 import VoucherCopyKept from "./Migrations/008_VoucherCopyKept.ts";
+import VoucherCopyTransport from "./Migrations/009_VoucherCopyTransport.ts";
 
 export const runMigrations = Effect.fn("runMigrations")(() =>
   Migrator.make({})({
@@ -20,6 +21,7 @@ export const runMigrations = Effect.fn("runMigrations")(() =>
       "006_VoucherCopyTiming": VoucherCopyTiming,
       "007_VoucherOnlyPackage": VoucherOnlyPackage,
       "008_VoucherCopyKept": VoucherCopyKept,
+      "009_VoucherCopyTransport": VoucherCopyTransport,
     }),
   }),
 );
