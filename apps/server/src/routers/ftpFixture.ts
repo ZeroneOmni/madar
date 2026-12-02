@@ -10,6 +10,12 @@ export async function ftpFixture(
     passive?: boolean;
     /** Sends only this many bytes of each file, then drops the data connection. */
     cutAfter?: number;
+    /** Leaves each data connection open after the file, so every transfer ends by the client. */
+    holdOpen?: boolean;
+    /** Replies to a transfer the client ended early; some servers send 426 and then 226. */
+    abortReplies?: readonly string[];
+    /** Drops the control connection once this many transfers have ended. */
+    hangUpAfter?: number;
     onRetrieve?: (path: string) => void;
   } = {},
 ) {
@@ -17,6 +23,7 @@ export async function ftpFixture(
   const listeners = new Set<NodeNet.Server>();
   let opened = 0;
   let retrieved = 0;
+  let ended = 0;
   const server = NodeNet.createServer((socket) => {
     opened++;
     clients.add(socket);
@@ -89,12 +96,15 @@ export async function ftpFixture(
           connection.on("finish", () => {
             finished = true;
           });
-          connection.on("close", () =>
-            send(finished ? "226 Transfer complete" : "426 Connection closed"),
-          );
+          connection.on("close", () => {
+            if (finished) send("226 Transfer complete");
+            else for (const line of options.abortReplies ?? ["426 Connection closed"]) send(line);
+            if (++ended === options.hangUpAfter) socket.destroy();
+          });
           if (options.cutAfter !== undefined) {
             connection.write(file.data.subarray(0, options.cutAfter), () => connection.destroy());
-          } else connection.end(file.data);
+          } else if (options.holdOpen) connection.write(file.data);
+          else connection.end(file.data);
         });
         return;
       }

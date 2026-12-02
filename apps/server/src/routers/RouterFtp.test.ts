@@ -56,6 +56,23 @@ it.live("reads size, time and header, then streams the file with progress", () =
   }).pipe(Effect.scoped, Effect.provide(services)),
 );
 
+it.live("stays in step after a header read the server answers with 426 and then 226", () =>
+  Effect.gen(function* () {
+    const server = yield* fixture({
+      holdOpen: true,
+      abortReplies: ["426 Connection closed; transfer aborted", "226 Abort successful"],
+    });
+    const ftp = yield* RouterFtp.RouterFtp;
+    yield* Effect.gen(function* () {
+      const session = yield* ftp.connect(input(server.port));
+      expect(Buffer.from(yield* session.head(FILE, 100))).toEqual(data.subarray(0, 100));
+      expect(Buffer.from(yield* session.head(FILE, 100))).toEqual(data.subarray(0, 100));
+      expect(yield* session.stat(FILE)).toEqual({ size: data.length, mtime: 1_700_000_000 });
+    }).pipe(Effect.scoped);
+    expect(server.retrievals()).toBe(2);
+  }).pipe(Effect.scoped, Effect.provide(services)),
+);
+
 it.live("tells a closed FTP port, a rejected login and a refused passive mode apart", () =>
   Effect.gen(function* () {
     const ftp = yield* RouterFtp.RouterFtp;

@@ -69,6 +69,9 @@ const withinStall = within(SFTP_LIMITS.stallSeconds, "stalled");
 const withinConnect = within(SFTP_LIMITS.connectSeconds, "timeout");
 /** A command the server does not implement or rejects as unknown. */
 const unsupported = (code: number) => code === 500 || code === 502 || code === 504;
+/** Replies that end or abort a transfer (RFC 959 4.2); NOOP never answers with one. */
+const endsTransfer = (code: number) =>
+  [225, 226, 250, 425, 426, 450, 451, 452, 550, 551, 552].includes(code);
 /**
  * Waits until `next` has a result, asking again each time a socket event calls the listener.
  * Resuming may run the fiber on, so the listener is cleared before it resumes.
@@ -269,9 +272,14 @@ const make = Effect.gen(function* () {
         filled += chunk.length;
       }
       data.destroy();
-      // Every RETR ends with exactly one reply, 226 or 426 after an early close. Reading it here
-      // keeps it from answering the next command.
-      yield* reply.pipe(withinConnect);
+      // An early close ends the RETR with 226, 426, or 426 then 226, depending on the server and
+      // on whether the file had already been sent. After the first, draining up to the NOOP's
+      // own answer keeps the next command from reading a stale reply.
+      yield* Effect.gen(function* () {
+        yield* reply;
+        let next = yield* send("NOOP");
+        while (endsTransfer(next.code)) next = yield* reply;
+      }).pipe(withinConnect);
       return new Uint8Array(Buffer.concat(parts).subarray(0, length));
     }, Effect.scoped);
 

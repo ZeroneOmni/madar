@@ -35,6 +35,15 @@ export class CopyFailure extends Schema.TaggedError<CopyFailure>()("CopyFailure"
   detail: Schema.optional(Schema.String),
 }) {}
 class Cancelled extends Schema.TaggedError<Cancelled>()("Cancelled", {}) {}
+/** Nothing accepted FTP connections, so the copy reports FTP as off rather than failed. */
+class FtpRefused extends Schema.TaggedError<FtpRefused>()("FtpRefused", {}) {}
+/** FTP failures that SFTP would meet too, so the copy fails without trying it. */
+const DEFINITIVE: ReadonlySet<CopyFailure["reason"]> = new Set([
+  "too-large",
+  "not-found",
+  "corrupt",
+  "storage",
+]);
 
 /** Timing of automatic copies. Manual copies skip the cooldown and the backoff. */
 const SNAPSHOT_TIMING = {
@@ -209,7 +218,11 @@ const make = Effect.gen(function* () {
     const temp = path.join(directory, `${NodeCrypto.randomUUID()}.sqlite`);
 
     /** The same check, download and verify over FTP or SFTP. */
-    const transfer = Effect.fnUntraced(function* (remote: RemoteFiles) {
+    const transfer = Effect.fnUntraced(function* (
+      remote: RemoteFiles,
+      /** Whether a failed verify keeps the downloaded file as a busy copy. */
+      keepUnverified: boolean,
+    ) {
       /**
        * Size, mtime and the header's change counter, which every commit increments. A journal
        * means a transaction is open: the copy still runs, but cannot count as exact.
@@ -256,9 +269,21 @@ const make = Effect.gen(function* () {
           }),
       });
       job.stage = "verify";
-      const after = yield* inspect("verify");
+      const after = yield* inspect("verify").pipe(
+        Effect.catch((error) =>
+          keepUnverified
+            ? Effect.as(
+                Effect.logInfo("Router database copy kept without a verify", {
+                  reason: error.reason,
+                }),
+                null,
+              )
+            : Effect.fail(error),
+        ),
+      );
       // Pages arrive in order over a minute or more; a commit in between can mix versions.
       const exact =
+        after !== null &&
         !before.writing &&
         !after.writing &&
         after.fingerprint === before.fingerprint &&
@@ -274,9 +299,9 @@ const make = Effect.gen(function* () {
           expectedBytes: before.size,
           receivedBytes: received,
           fingerprintBefore: before.fingerprint,
-          fingerprintAfter: after.fingerprint,
+          fingerprintAfter: after?.fingerprint ?? null,
           journalBefore: before.writing,
-          journalAfter: after.writing,
+          journalAfter: after?.writing ?? null,
         },
       };
     });
@@ -304,21 +329,24 @@ const make = Effect.gen(function* () {
         .pipe(mapSftp("connect"));
       // First use pins the router's key; a later change fails until the operator trusts it.
       if (state.hostKey === null) yield* save({ ...state, hostKey: session.hostKey });
-      return yield* transfer({
-        stat: (name, stage) => session.stat(name).pipe(mapSftp(stage)),
-        head: (name, length, stage) => session.head(name, length).pipe(mapSftp(stage)),
-        download: (name, destination, options) =>
-          session.download(name, destination, options).pipe(mapSftp("download")),
-      });
-    }).pipe(Effect.scoped);
-    // FTP failures never reach the operator: the copy goes on over SFTP.
-    const mapFtp = (stage: CopyFailure["stage"]) =>
-      Effect.mapError((error: RouterFtp.RouterFtpError) =>
-        fail(
-          stage,
-          error.reason === "off" || error.reason === "unsupported" ? "network" : error.reason,
-        ),
+      return yield* transfer(
+        {
+          stat: (name, stage) => session.stat(name).pipe(mapSftp(stage)),
+          head: (name, length, stage) => session.head(name, length).pipe(mapSftp(stage)),
+          download: (name, destination, options) =>
+            session.download(name, destination, options).pipe(mapSftp("download")),
+        },
+        false,
       );
+    }).pipe(Effect.scoped);
+    // Transport failures never reach the operator: the copy goes on over SFTP.
+    const fromFtp = (stage: CopyFailure["stage"], error: RouterFtp.RouterFtpError) =>
+      fail(
+        stage,
+        error.reason === "off" || error.reason === "unsupported" ? "network" : error.reason,
+      );
+    const mapFtp = (stage: CopyFailure["stage"]) =>
+      Effect.mapError((error: RouterFtp.RouterFtpError) => fromFtp(stage, error));
     const overFtp = Effect.gen(function* () {
       const session = yield* ftp
         .connect({
@@ -327,18 +355,26 @@ const make = Effect.gen(function* () {
           username: target.router.username,
           password,
         })
-        .pipe(mapFtp("connect"));
-      return yield* transfer({
-        stat: (name, stage) => session.stat(name).pipe(mapFtp(stage)),
-        head: (name, length, stage) => session.head(name, length).pipe(mapFtp(stage)),
-        download: (name, destination, options) =>
-          session.download(name, destination, options).pipe(mapFtp("download")),
-      });
+        .pipe(
+          Effect.mapError((error) =>
+            error.reason === "off" ? new FtpRefused() : fromFtp("connect", error),
+          ),
+        );
+      // RouterOS 6 may drop the control connection after a whole file; the copy is still there.
+      return yield* transfer(
+        {
+          stat: (name, stage) => session.stat(name).pipe(mapFtp(stage)),
+          head: (name, length, stage) => session.head(name, length).pipe(mapFtp(stage)),
+          download: (name, destination, options) =>
+            session.download(name, destination, options).pipe(mapFtp("download")),
+        },
+        true,
+      );
     }).pipe(Effect.scoped);
 
     return yield* Effect.gen(function* () {
       // RouterOS 6 serves FTP many times faster than SFTP, so a copy spends less time racing
-      // User Manager's writes. A disabled service or any FTP failure falls back to SFTP.
+      // User Manager's writes. A disabled service or an FTP transport failure falls back to SFTP.
       const { outcome, transport, ftpFallback } =
         ftpService?.disabled === "true"
           ? { outcome: yield* overSftp, transport: "sftp" as const, ftpFallback: "off" as const }
@@ -350,9 +386,12 @@ const make = Effect.gen(function* () {
               })),
               Effect.catch((error) =>
                 Effect.gen(function* () {
+                  if (error._tag === "CopyFailure" && DEFINITIVE.has(error.reason))
+                    return yield* error;
                   yield* Effect.logInfo("Router database copy over FTP failed; using SFTP", {
-                    stage: error.stage,
-                    reason: error.reason,
+                    ...(error._tag === "CopyFailure"
+                      ? { stage: error.stage, reason: error.reason }
+                      : { stage: "connect", reason: "off" }),
                   });
                   yield* fs.remove(temp, { force: true }).pipe(Effect.ignore);
                   job.stage = "connect";
@@ -362,7 +401,8 @@ const make = Effect.gen(function* () {
                   return {
                     outcome: yield* overSftp,
                     transport: "sftp" as const,
-                    ftpFallback: "failed" as const,
+                    ftpFallback:
+                      error._tag === "FtpRefused" ? ("off" as const) : ("failed" as const),
                   };
                 }),
               ),

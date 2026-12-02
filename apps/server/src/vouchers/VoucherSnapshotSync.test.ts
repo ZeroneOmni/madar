@@ -15,7 +15,7 @@ import * as RouterApi from "../routers/RouterApi.ts";
 import * as RouterFtp from "../routers/RouterFtp.ts";
 import * as RouterSftp from "../routers/RouterSftp.ts";
 import { ftpFixture } from "../routers/ftpFixture.ts";
-import { sftpFixture } from "../routers/sftpFixture.ts";
+import { closedPort, sftpFixture } from "../routers/sftpFixture.ts";
 import * as VoucherService from "./VoucherService.ts";
 import * as VoucherSnapshotReader from "./VoucherSnapshotReader.ts";
 import * as VoucherSnapshotSync from "./VoucherSnapshotSync.ts";
@@ -761,5 +761,78 @@ it.effect("copies over FTP first and falls back to SFTP when FTP is off or fails
       ),
     );
     expect(restarted).toMatchObject({ transport: "sftp", ftpFallback: "off" });
+  }).pipe(Effect.scoped, Effect.provide(base)),
+);
+
+it.effect(
+  "reports FTP off when nothing accepts it, and trusts no other route for a missing file",
+  () =>
+    Effect.gen(function* () {
+      const { ssh, router, scope } = yield* harness();
+      const empty = yield* Effect.acquireDisposable(Effect.promise(() => ftpFixture(new Map())));
+      // An SQLite-sized file that is not one: SFTP would serve the same bytes.
+      const garbage = yield* Effect.acquireDisposable(
+        Effect.promise(() =>
+          ftpFixture(new Map([[FILE, { data: Buffer.alloc(4096, 7), mtime: 1_700_000_000 }]])),
+        ),
+      );
+      router.ftp.disabled = "false";
+      // The service list says FTP is on, but its port refuses connections.
+      router.ftp.port = String(yield* Effect.promise(closedPort));
+      yield* inProcess(
+        Effect.gen(function* () {
+          const snapshots = yield* VoucherSnapshotSync.VoucherSnapshotSync;
+          yield* snapshots.start(scope, "owner");
+          expect(yield* snapshots.settled(scope)).toMatchObject({
+            outcome: "accepted",
+            transport: "sftp",
+            ftpFallback: "off",
+          });
+          expect(ssh.connections()).toBe(1);
+          router.ftp.port = String(empty.port);
+          yield* snapshots.start(scope, "owner");
+          expect(yield* snapshots.settled(scope)).toMatchObject({
+            failure: { stage: "check", reason: "not-found" },
+          });
+          router.ftp.port = String(garbage.port);
+          yield* snapshots.start(scope, "owner");
+          expect(yield* snapshots.settled(scope)).toMatchObject({
+            failure: { stage: "check", reason: "corrupt" },
+          });
+          expect(ssh.connections()).toBe(1);
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(base)),
+);
+
+it.effect("keeps a whole FTP download as a busy copy when the router hangs up before verify", () =>
+  Effect.gen(function* () {
+    const { files, ssh, router, scope, copies, fs } = yield* harness();
+    // The header read, then the download: the control connection drops after the second.
+    const ftp = yield* Effect.acquireDisposable(
+      Effect.promise(() => ftpFixture(files, { hangUpAfter: 2 })),
+    );
+    router.ftp.disabled = "false";
+    router.ftp.port = String(ftp.port);
+    yield* inProcess(
+      Effect.gen(function* () {
+        const vouchers = yield* VoucherService.VoucherService;
+        const snapshots = yield* VoucherSnapshotSync.VoucherSnapshotSync;
+        yield* vouchers.sync(scope, "owner");
+        expect(yield* snapshots.settled(scope)).toMatchObject({
+          outcome: "accepted",
+          failure: null,
+          capturedBusy: true,
+          transport: "ftp",
+          ftpFallback: null,
+        });
+        expect(ftp.retrievals()).toBe(2);
+        expect(ssh.connections()).toBe(0);
+        expect((yield* vouchers.list(query(scope))).items[0]!.package).toMatchObject({
+          download: 200,
+        });
+        expect(yield* fs.readDirectory(copies)).toEqual([]);
+      }),
+    );
   }).pipe(Effect.scoped, Effect.provide(base)),
 );
