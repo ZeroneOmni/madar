@@ -33,6 +33,7 @@ it.effect("initializes local authentication and voucher storage", () =>
         "voucher_db_captures",
         "voucher_db_routers",
         "voucher_db_snapshots",
+        "voucher_ended_packages",
         "voucher_field_choices",
         "voucher_field_values",
         "voucher_fields",
