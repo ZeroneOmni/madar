@@ -312,7 +312,6 @@ joined AS (
     CASE WHEN s.kept_captured_at IS NULL THEN params.captured_busy ELSE s.kept_busy END
       AS captured_busy,
     max(v.observed_at, COALESCE(params.synced_at, '')) AS seen_at,
-    COALESCE(NULLIF(v.profile, ''), e.profile, '') AS eff_profile,
     e.profile AS e_profile, e.source AS e_source, e.started_at AS e_started_at,
     e.ends_at AS e_ends_at, e.download AS e_download, e.upload AS e_upload, e.uptime AS e_uptime,
     e.captured_at AS e_captured_at, COALESCE(e.captured_busy, 0) AS e_captured_busy,
