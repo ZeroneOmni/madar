@@ -70,14 +70,16 @@ function Explained({ label, children }: { label: ReactNode; children: string }) 
 export function RemainingCell({ row }: { row: VoucherRow }) {
   const { t, locale } = useLocale();
   const remaining = row.remaining;
+  const detached = row.profile === "" && row.lastProfile !== "";
   const amount = remaining.amount ?? 0;
   const timed = remaining.kind === "validity" || remaining.kind === "uptime";
   const value = timed ? formatSpan(amount, locale) : formatBytes(amount, locale);
-  const marker = estimated(remaining) ? (
-    <span aria-hidden="true" className="me-1 text-muted-foreground">
-      ≈
-    </span>
-  ) : null;
+  const marker =
+    !detached && estimated(remaining) ? (
+      <span aria-hidden="true" className="me-1 text-muted-foreground">
+        ≈
+      </span>
+    ) : null;
   const time = remaining.capturedAt
     ? copyTime(remaining.capturedAt, remaining.capturedBusy, locale)
     : "";
@@ -102,12 +104,19 @@ export function RemainingCell({ row }: { row: VoucherRow }) {
       );
     case "used-up":
     case "expired":
+    case "ended":
       return (
         <Explained
           label={
             <span className="font-medium text-destructive-foreground">
               {marker}
-              {t(remaining.state === "used-up" ? "Used up" : "Expired")}
+              {t(
+                remaining.state === "used-up"
+                  ? "Used up"
+                  : remaining.state === "expired"
+                    ? "Expired"
+                    : "Finished",
+              )}
             </span>
           }
         >
@@ -115,7 +124,7 @@ export function RemainingCell({ row }: { row: VoucherRow }) {
             remaining.endsAt
               ? t("Ended {time} router time.", { time: formatRouterTime(remaining.endsAt, locale) })
               : "",
-            source,
+            detached ? t("Last package ended on the router.") : source,
           ]
             .filter(Boolean)
             .join(" ")}
@@ -202,7 +211,7 @@ export function cellText(key: ColumnKey, row: VoucherRow, locale: Locale, t: Tra
     case "state":
       return t(row.disabled ? "Disabled" : (row.activeSessions ?? 0) > 0 ? "Online" : "Enabled");
     case "profile":
-      return row.profile;
+      return row.profile || row.lastProfile;
     case "remaining":
       return row.remaining.amount === null ? "" : String(row.remaining.amount);
     case "dataUsed":
@@ -274,6 +283,10 @@ export function Cell({ column, row }: { column: ColumnKey; row: VoucherRow }) {
     case "profile":
       return row.profile ? (
         <bdi>{row.profile}</bdi>
+      ) : row.lastProfile ? (
+        <Explained label={<bdi className="text-muted-foreground">{row.lastProfile}</bdi>}>
+          {t("Previous profile. No active profile on the router.")}
+        </Explained>
       ) : (
         <span className="text-muted-foreground">{t("No profile")}</span>
       );

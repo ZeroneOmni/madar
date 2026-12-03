@@ -10,6 +10,7 @@ export function voucherRow(overrides: Partial<VoucherRow> = {}): VoucherRow {
     active: false,
     incomplete: false,
     profile: "",
+    lastProfile: "",
     sharedUsers: 1,
     download: null,
     upload: null,

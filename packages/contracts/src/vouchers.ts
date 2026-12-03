@@ -17,6 +17,7 @@ export const VoucherRemaining = Schema.Struct({
     "ends",
     "used-up",
     "expired",
+    "ended",
     "not-started",
   ]),
   reason: Schema.Literals([
@@ -180,6 +181,8 @@ export const VoucherPackageUsage = Schema.Struct({
 export type VoucherPackageUsage = typeof VoucherPackageUsage.Type;
 export const VoucherRow = Schema.Struct({
   ...Voucher.fields,
+  /** Last known package when `profile` is empty on the router; empty otherwise. */
+  lastProfile: Text,
   price: Schema.NullOr(Schema.Number),
   quota: VoucherQuota,
   validity: Count,
