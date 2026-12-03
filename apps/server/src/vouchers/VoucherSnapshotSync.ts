@@ -22,6 +22,7 @@ import {
 } from "@madar/contracts";
 import * as ServerConfig from "../config.ts";
 import * as RouterApi from "../routers/RouterApi.ts";
+import * as RouterFtp from "../routers/RouterFtp.ts";
 import * as RouterSftp from "../routers/RouterSftp.ts";
 import * as VoucherSnapshotReader from "./VoucherSnapshotReader.ts";
 import * as VoucherStore from "./VoucherStore.ts";
@@ -34,6 +35,13 @@ export class CopyFailure extends Schema.TaggedError<CopyFailure>()("CopyFailure"
   detail: Schema.optional(Schema.String),
 }) {}
 class Cancelled extends Schema.TaggedError<Cancelled>()("Cancelled", {}) {}
+/** Nothing accepted FTP connections, so the copy reports FTP as off rather than failed. */
+class FtpRefused extends Schema.TaggedError<FtpRefused>()("FtpRefused", {}) {}
+/**
+ * FTP failures that SFTP would meet too, so the copy fails without trying it. Not a missing or
+ * corrupt file: FTP answers 550 for denied paths too, and a header cut short looks corrupt.
+ */
+const DEFINITIVE: ReadonlySet<CopyFailure["reason"]> = new Set(["too-large", "storage"]);
 
 /** Timing of automatic copies. Manual copies skip the cooldown and the backoff. */
 const SNAPSHOT_TIMING = {
@@ -76,9 +84,29 @@ const emptyState: VoucherStore.DatabaseState = {
   retryAt: null,
   hostKey: null,
   offeredHostKey: null,
+  transport: null,
+  ftpFallback: null,
 };
 const isStage = Schema.is(RouterDatabaseStage);
 const isReason = Schema.is(RouterDatabaseFailureReason);
+
+/** A router's files over FTP or SFTP, failing with the copy's stage. */
+interface RemoteFiles {
+  readonly stat: (
+    path: string,
+    stage: CopyFailure["stage"],
+  ) => Effect.Effect<RouterSftp.RemoteFile | null, CopyFailure>;
+  readonly head: (
+    path: string,
+    length: number,
+    stage: CopyFailure["stage"],
+  ) => Effect.Effect<Uint8Array, CopyFailure>;
+  readonly download: (
+    path: string,
+    destination: string,
+    options: Omit<RouterSftp.DownloadOptions, "resumeFrom">,
+  ) => Effect.Effect<number, CopyFailure>;
+}
 
 interface Job {
   readonly trigger: RouterDatabaseTrigger;
@@ -135,6 +163,7 @@ export class VoucherSnapshotSync extends Context.Service<
 const make = Effect.gen(function* () {
   const api = yield* RouterApi.RouterApi;
   const sftp = yield* RouterSftp.RouterSftp;
+  const ftp = yield* RouterFtp.RouterFtp;
   const reader = yield* VoucherSnapshotReader.VoucherSnapshotReader;
   const store = yield* VoucherStore.VoucherStore;
   const fs = yield* FileSystem.FileSystem;
@@ -175,13 +204,9 @@ const make = Effect.gen(function* () {
     const password = yield* api
       .password(target.router, owner)
       .pipe(Effect.mapError(() => fail("connect", "disconnected")));
-    const service = yield* apiRead([
-      "/ip/service/print",
-      "=.proplist=name,port,disabled",
-      "?name=ssh",
-    ]);
-    if (service[0]?.disabled === "true") return yield* fail("connect", "ssh-off");
-    const port = Number(service[0]?.port) || 22;
+    const services = yield* apiRead(["/ip/service/print", "=.proplist=name,port,disabled"]);
+    const ssh = services.find((row) => row.name === "ssh");
+    const ftpService = services.find((row) => row.name === "ftp");
     const database = yield* apiRead(["/tool/user-manager/database/print", "=.proplist=db-path"]);
     const folder = (database[0]?.["db-path"] ?? "").replace(/^\/+|\/+$/g, "") || "user-manager";
     const file = `${folder}/sqldb`;
@@ -190,102 +215,197 @@ const make = Effect.gen(function* () {
     // version of the live file that User Manager has changed since.
     const temp = path.join(directory, `${NodeCrypto.randomUUID()}.sqlite`);
 
-    return yield* Effect.gen(function* () {
-      const outcome = yield* Effect.gen(function* () {
-        const mapSftp = (stage: CopyFailure["stage"]) =>
-          Effect.mapError((error: RouterSftp.RouterSftpError) =>
-            error.reason === "host-key"
-              ? new CopyFailure({
-                  stage: "connect",
-                  reason: "host-key",
-                  ...(error.offeredHostKey ? { offeredHostKey: error.offeredHostKey } : {}),
-                })
-              : fail(stage, error.reason),
-          );
-        const session = yield* sftp
-          .connect({
-            host: target.router.host,
-            port,
-            username: target.router.username,
-            password,
-            hostKey: state.hostKey,
-          })
-          .pipe(mapSftp("connect"));
-        // First use pins the router's key; a later change fails until the operator trusts it.
-        if (state.hostKey === null) yield* save({ ...state, hostKey: session.hostKey });
-        /**
-         * Size, mtime and the header's change counter, which every commit increments. A journal
-         * means a transaction is open: the copy still runs, but cannot count as exact.
-         */
-        const inspect = Effect.fnUntraced(function* (stage: CopyFailure["stage"]) {
-          const info = yield* session.stat(file).pipe(mapSftp(stage));
-          if (!info) return yield* fail(stage, "not-found");
-          const writing = (yield* session.stat(journal).pipe(mapSftp(stage))) !== null;
-          const head = yield* session.head(file, 100).pipe(mapSftp(stage));
-          if (
-            head.length < 100 ||
-            Buffer.from(head.subarray(0, HEADER.length)).toString("latin1") !== HEADER
-          )
-            return yield* fail(stage, "corrupt");
-          const counter = Buffer.from(head).readUInt32BE(24);
-          const digest = NodeCrypto.createHash("sha256").update(head).digest("hex").slice(0, 32);
-          return {
-            size: info.size,
-            writing,
-            fingerprint: `${info.size}:${info.mtime}:${counter}:${digest}`,
-          };
-        });
-        job.stage = "check";
-        const before = yield* inspect("check");
+    /** The same check, download and verify over FTP or SFTP. */
+    const transfer = Effect.fnUntraced(function* (
+      remote: RemoteFiles,
+      /** Whether a failed verify keeps the downloaded file as a busy copy. */
+      keepUnverified: boolean,
+    ) {
+      /**
+       * Size, mtime and the header's change counter, which every commit increments. A journal
+       * means a transaction is open: the copy still runs, but cannot count as exact.
+       */
+      const inspect = Effect.fnUntraced(function* (stage: CopyFailure["stage"]) {
+        const info = yield* remote.stat(file, stage);
+        if (!info) return yield* fail(stage, "not-found");
+        const writing = (yield* remote.stat(journal, stage)) !== null;
+        const head = yield* remote.head(file, 100, stage);
         if (
-          job.trigger === "automatic" &&
-          !before.writing &&
-          before.fingerprint === state.fingerprint
+          head.length < 100 ||
+          Buffer.from(head.subarray(0, HEADER.length)).toString("latin1") !== HEADER
         )
-          return { kind: "unchanged" as const, fingerprint: before.fingerprint };
-        if (before.size > RouterSftp.SFTP_LIMITS.maxBytes) return yield* fail("check", "too-large");
-        job.stage = "download";
-        job.total = before.size;
-        job.received = 0;
-        const started = yield* now;
-        job.downloadStarted = started;
-        const received = yield* session
-          .download(file, temp, {
-            bytesPerSecond:
-              job.trigger === "manual" ? null : RouterSftp.SFTP_LIMITS.automaticBytesPerSecond,
-            onProgress: (count, total) =>
-              Effect.sync(() => {
-                job.received = count;
-                job.total = total;
-              }),
-          })
-          .pipe(mapSftp("download"));
-        job.stage = "verify";
-        const after = yield* inspect("verify");
-        // Pages arrive in order over a minute or more; a commit in between can mix versions.
-        const exact =
-          !before.writing &&
-          !after.writing &&
-          after.fingerprint === before.fingerprint &&
-          received === before.size;
+          return yield* fail(stage, "corrupt");
+        const counter = Buffer.from(head).readUInt32BE(24);
+        const digest = NodeCrypto.createHash("sha256").update(head).digest("hex").slice(0, 32);
         return {
-          kind: "copied" as const,
-          // A mixed copy matches no single state of the file, so it never confirms a later check.
-          fingerprint: exact ? before.fingerprint : null,
-          busy: !exact,
-          capturedAt: isoAt(started),
-          copiedUntil: isoAt(yield* now),
-          transfer: {
-            expectedBytes: before.size,
-            receivedBytes: received,
-            fingerprintBefore: before.fingerprint,
-            fingerprintAfter: after.fingerprint,
-            journalBefore: before.writing,
-            journalAfter: after.writing,
-          },
+          size: info.size,
+          writing,
+          fingerprint: `${info.size}:${info.mtime}:${counter}:${digest}`,
         };
-      }).pipe(Effect.scoped);
-      if (outcome.kind === "unchanged") return outcome;
+      });
+      job.stage = "check";
+      const before = yield* inspect("check");
+      if (
+        job.trigger === "automatic" &&
+        !before.writing &&
+        before.fingerprint === state.fingerprint
+      )
+        return { kind: "unchanged" as const, fingerprint: before.fingerprint };
+      if (before.size > RouterSftp.SFTP_LIMITS.maxBytes) return yield* fail("check", "too-large");
+      job.stage = "download";
+      job.total = before.size;
+      job.received = 0;
+      const started = yield* now;
+      job.downloadStarted = started;
+      const received = yield* remote.download(file, temp, {
+        bytesPerSecond:
+          job.trigger === "manual" ? null : RouterSftp.SFTP_LIMITS.automaticBytesPerSecond,
+        onProgress: (count, total) =>
+          Effect.sync(() => {
+            job.received = count;
+            job.total = total;
+          }),
+      });
+      job.stage = "verify";
+      const after = yield* inspect("verify").pipe(
+        Effect.catch((error) =>
+          keepUnverified
+            ? Effect.as(
+                Effect.logInfo("Router database copy kept without a verify", {
+                  reason: error.reason,
+                }),
+                null,
+              )
+            : Effect.fail(error),
+        ),
+      );
+      // Pages arrive in order over a minute or more; a commit in between can mix versions.
+      const exact =
+        after !== null &&
+        !before.writing &&
+        !after.writing &&
+        after.fingerprint === before.fingerprint &&
+        received === before.size;
+      return {
+        kind: "copied" as const,
+        // A mixed copy matches no single state of the file, so it never confirms a later check.
+        fingerprint: exact ? before.fingerprint : null,
+        busy: !exact,
+        capturedAt: isoAt(started),
+        copiedUntil: isoAt(yield* now),
+        transfer: {
+          expectedBytes: before.size,
+          receivedBytes: received,
+          fingerprintBefore: before.fingerprint,
+          fingerprintAfter: after?.fingerprint ?? null,
+          journalBefore: before.writing,
+          journalAfter: after?.writing ?? null,
+        },
+      };
+    });
+
+    const mapSftp = (stage: CopyFailure["stage"]) =>
+      Effect.mapError((error: RouterSftp.RouterSftpError) =>
+        error.reason === "host-key"
+          ? new CopyFailure({
+              stage: "connect",
+              reason: "host-key",
+              ...(error.offeredHostKey ? { offeredHostKey: error.offeredHostKey } : {}),
+            })
+          : fail(stage, error.reason),
+      );
+    const overSftp = Effect.gen(function* () {
+      if (ssh?.disabled === "true") return yield* fail("connect", "ssh-off");
+      const session = yield* sftp
+        .connect({
+          host: target.router.host,
+          port: Number(ssh?.port) || 22,
+          username: target.router.username,
+          password,
+          hostKey: state.hostKey,
+        })
+        .pipe(mapSftp("connect"));
+      // First use pins the router's key; a later change fails until the operator trusts it.
+      if (state.hostKey === null) yield* save({ ...state, hostKey: session.hostKey });
+      return yield* transfer(
+        {
+          stat: (name, stage) => session.stat(name).pipe(mapSftp(stage)),
+          head: (name, length, stage) => session.head(name, length).pipe(mapSftp(stage)),
+          download: (name, destination, options) =>
+            session.download(name, destination, options).pipe(mapSftp("download")),
+        },
+        false,
+      );
+    }).pipe(Effect.scoped);
+    // Transport failures never reach the operator: the copy goes on over SFTP.
+    const fromFtp = (stage: CopyFailure["stage"], error: RouterFtp.RouterFtpError) =>
+      fail(
+        stage,
+        error.reason === "off" || error.reason === "unsupported" ? "network" : error.reason,
+      );
+    const mapFtp = (stage: CopyFailure["stage"]) =>
+      Effect.mapError((error: RouterFtp.RouterFtpError) => fromFtp(stage, error));
+    const overFtp = Effect.gen(function* () {
+      const session = yield* ftp
+        .connect({
+          host: target.router.host,
+          port: Number(ftpService?.port) || 21,
+          username: target.router.username,
+          password,
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            error.reason === "off" ? new FtpRefused() : fromFtp("connect", error),
+          ),
+        );
+      // RouterOS 6 may drop the control connection after a whole file; the copy is still there.
+      return yield* transfer(
+        {
+          stat: (name, stage) => session.stat(name).pipe(mapFtp(stage)),
+          head: (name, length, stage) => session.head(name, length).pipe(mapFtp(stage)),
+          download: (name, destination, options) =>
+            session.download(name, destination, options).pipe(mapFtp("download")),
+        },
+        true,
+      );
+    }).pipe(Effect.scoped);
+
+    return yield* Effect.gen(function* () {
+      // RouterOS 6 serves FTP many times faster than SFTP, so a copy spends less time racing
+      // User Manager's writes. A disabled service or an FTP transport failure falls back to SFTP.
+      const { outcome, transport, ftpFallback } =
+        ftpService?.disabled === "true"
+          ? { outcome: yield* overSftp, transport: "sftp" as const, ftpFallback: "off" as const }
+          : yield* overFtp.pipe(
+              Effect.map((outcome) => ({
+                outcome,
+                transport: "ftp" as const,
+                ftpFallback: null,
+              })),
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  if (error._tag === "CopyFailure" && DEFINITIVE.has(error.reason))
+                    return yield* error;
+                  yield* Effect.logInfo("Router database copy over FTP failed; using SFTP", {
+                    ...(error._tag === "CopyFailure"
+                      ? { stage: error.stage, reason: error.reason }
+                      : { stage: "connect", reason: "off" }),
+                  });
+                  yield* fs.remove(temp, { force: true }).pipe(Effect.ignore);
+                  job.stage = "connect";
+                  job.received = 0;
+                  job.total = null;
+                  job.downloadStarted = null;
+                  return {
+                    outcome: yield* overSftp,
+                    transport: "sftp" as const,
+                    ftpFallback:
+                      error._tag === "FtpRefused" ? ("off" as const) : ("failed" as const),
+                  };
+                }),
+              ),
+            );
+      if (outcome.kind === "unchanged") return { ...outcome, transport, ftpFallback };
       job.stage = "read";
       const contents = yield* reader.read(temp).pipe(
         Effect.mapError(
@@ -313,6 +433,8 @@ const make = Effect.gen(function* () {
         published.reduce((sum, item) => sum + item[field], 0);
       yield* Effect.logInfo("Router database copy published", {
         attempt: job.attempt,
+        transport,
+        ftpFallback,
         busy,
         ...transfer,
         users: contents.users.length,
@@ -329,6 +451,8 @@ const make = Effect.gen(function* () {
         busy,
         capturedAt,
         skipped: contents.skipped.length,
+        transport,
+        ftpFallback,
       };
     }).pipe(Effect.ensuring(fs.remove(temp, { force: true }).pipe(Effect.ignore)));
   });
@@ -397,6 +521,8 @@ const make = Effect.gen(function* () {
             paused: false,
             retryAt: null,
             offeredHostKey: null,
+            transport: value.transport,
+            ftpFallback: value.ftpFallback,
           });
           // An unchanged file holds the same data, so the accepted copy is confirmed as of now.
           if (value.kind === "unchanged")
@@ -571,6 +697,8 @@ const make = Effect.gen(function* () {
       retryAt: state?.retryAt ?? null,
       hostKey: state?.hostKey ?? null,
       offeredHostKey: state?.offeredHostKey ?? null,
+      transport: state?.transport ?? null,
+      ftpFallback: state?.ftpFallback ?? null,
     } satisfies RouterDatabaseStatus;
   });
 

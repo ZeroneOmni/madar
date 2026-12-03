@@ -60,7 +60,12 @@ export interface DatabaseUser {
  */
 export type SkipReason = Exclude<
   RouterDatabaseSkipReason,
-  "ambiguous" | "not-in-copy" | "changed-during-copy"
+  | "ambiguous"
+  | "not-in-copy"
+  | "changed-during-copy"
+  | "download-moved"
+  | "upload-moved"
+  | "uptime-moved"
 >;
 export interface SkippedUser {
   readonly id: number;
@@ -354,16 +359,17 @@ const read = Effect.fn("VoucherSnapshotReader.read")(function* () {
       const custId = integer(row.custId);
       const customer = customerTwice.has(custId) ? undefined : customers.get(custId);
       const username = text(row.userName);
-      const lifetime = {
-        download: integer(row.downloadUsed),
-        upload: integer(row.uploadUsed),
-        uptime: integer(row.uptimeUsed),
-      };
       const counted = totals.get(id) ?? { download: 0, upload: 0, uptime: 0 };
+      /**
+       * Package counters add up to at most the lifetime ones. A live copy reads `ucounters` after
+       * `user`, so an online user's packages can run ahead: the newer value is the lower bound.
+       */
+      const lifetime = {
+        download: Math.max(integer(row.downloadUsed), counted.download),
+        upload: Math.max(integer(row.uploadUsed), counted.upload),
+        uptime: Math.max(integer(row.uptimeUsed), counted.uptime),
+      };
       const reasons: SkipReason[] = [];
-      // Per-package counters can never exceed the lifetime counters they add up to.
-      for (const metric of ["download", "upload", "uptime"] as const)
-        if (counted[metric] > lifetime[metric]) reasons.push(`${metric}-moved`);
       if (uncertain.has(id)) reasons.push("duplicate-assignment");
       if (customer === undefined) reasons.push("no-customer");
       if (!username) reasons.push("no-username");

@@ -93,8 +93,10 @@ import { formatDateTime, formatNumber } from "../locale";
 import { formatBytes, formatSpan } from "./format";
 import {
   FailureDetail,
+  FtpHint,
   actionableFailures,
   failureReasons,
+  ftpFallbackOf,
   runningStages,
   skipCauses,
   stoppedStages,
@@ -350,6 +352,9 @@ function CustomerVouchers({
     }
   });
   const job = database.status?.job ?? null;
+  // Right after a manual copy that fell back to SFTP, the operator just waited for it.
+  const ftpFallback =
+    finished && !job && finished.outcome !== "failed" ? ftpFallbackOf(finished) : null;
   const update = () => {
     setFinished(null);
     watching.current = true;
@@ -525,6 +530,7 @@ function CustomerVouchers({
       {finished && !job && (
         <DatabaseResult status={finished} onRetry={update} onDismiss={() => setFinished(null)} />
       )}
+      {ftpFallback && <FtpHint fallback={ftpFallback} />}
       {operation && <OperationResult operation={operation} onDismiss={() => setOperation(null)} />}
       {credentials.length > 0 && (
         <Notice

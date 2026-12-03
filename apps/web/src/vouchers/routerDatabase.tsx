@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import type {
   RouterProfile,
   RouterDatabaseFailureReason,
+  RouterDatabaseFtpFallback,
   RouterDatabaseScope,
   RouterDatabaseSkipReason,
   RouterDatabaseStage,
   RouterDatabaseStatus,
 } from "@madar/contracts";
-import { CircleAlert, Database, TriangleAlert } from "lucide-react";
+import { CircleAlert, Database, TriangleAlert, Zap } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Detail, Notice } from "../components/WorkspacePage";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -111,6 +112,50 @@ export function FailureDetail({ detail }: { detail: string | null }) {
   );
 }
 
+/** The SFTP fallback a status reports, or null when FTP was used or nothing was copied yet. */
+export function ftpFallbackOf(status: RouterDatabaseStatus) {
+  return status.transport === "sftp" ? status.ftpFallback : null;
+}
+
+/**
+ * Shown after a copy fell back to SFTP. RouterOS 6 serves the same file over FTP many times
+ * faster, so the copy also overlaps fewer User Manager writes.
+ */
+export function FtpHint({ fallback }: { fallback: RouterDatabaseFtpFallback }) {
+  const { t } = useLocale();
+  return (
+    <Notice tone="info" icon={<Zap />}>
+      <span className="block">
+        {t(
+          fallback === "off"
+            ? "FTP is off on this router, so Madar copied its database over SFTP."
+            : "FTP did not work on this router, so Madar copied its database over SFTP.",
+        )}
+      </span>
+      <span className="mt-1 block text-xs text-muted-foreground">
+        {t(
+          "Turn FTP on to copy in seconds instead of minutes on RouterOS 6, with fewer usage counters changing mid-copy. Madar tries FTP first on every copy.",
+        )}
+      </span>
+      <span className="mt-2 block text-xs font-medium">{t("In WinBox:")}</span>
+      <ol className="mt-1 list-decimal space-y-0.5 ps-5 text-xs text-muted-foreground">
+        <li>
+          <bdi dir="ltr">IP → Services</bdi>: {t("enable the ftp service.")}
+        </li>
+        <li>
+          <bdi dir="ltr">System → Users → Groups</bdi>:{" "}
+          {t("give the router account's group the ftp policy.")}
+        </li>
+      </ol>
+      {fallback === "failed" && (
+        <span className="mt-1 block text-xs text-muted-foreground">
+          {t("If both are set, check that no firewall rule blocks FTP to the router.")}
+        </span>
+      )}
+    </Notice>
+  );
+}
+
 /**
  * Router database copy status for one router. Asks again only while a copy is scheduled or
  * running; an idle router costs nothing. `onFinished` hears each copy that ends while watched.
@@ -198,6 +243,7 @@ export function RouterDatabaseSettings({
   const [confirming, setConfirming] = useState(false);
   const status = database.status;
   if (!status) return null;
+  const fallback = status.job ? null : ftpFallbackOf(status);
   const failure =
     status.failure && actionableFailures.has(status.failure.reason) ? status.failure : null;
   const summary = status.job
@@ -297,6 +343,7 @@ export function RouterDatabaseSettings({
           )}
         </Notice>
       )}
+      {fallback && <FtpHint fallback={fallback} />}
     </div>
   );
 }

@@ -1048,13 +1048,13 @@ it.effect(
         databaseUser(1, "steady", { used: GiB / 2 }),
         databaseUser(2, "online", { used: GiB / 2 }),
       ]);
-      // A busy copy whose counters for "online" moved while it ran; "later" is not in either copy.
+      // A busy copy that missed the counter rows of "online"; "later" is not in either copy.
       const published = yield* publish(
         store,
         40,
         [databaseUser(1, "steady", { used: GiB / 4 })],
         50,
-        [skippedUser(2, "online", ["uptime-moved"])],
+        [skippedUser(2, "online", ["counters-missing"])],
       );
       expect(published).toMatchObject([
         {
@@ -1064,8 +1064,8 @@ it.effect(
           keptSince: madarAt(20),
           skipped: 1,
           reasons: [
+            { reason: "counters-missing", count: 1 },
             { reason: "not-in-copy", count: 1 },
-            { reason: "uptime-moved", count: 1 },
           ],
         },
       ]);
@@ -1123,7 +1123,7 @@ it.effect("counts only each customer's own vouchers, each one once, with one rea
       [databaseUser(1, "card-1"), databaseUser(5, "twin"), databaseUser(6, "twin")],
       undefined,
       [
-        skippedUser(3, "torn", ["download-moved", "uptime-moved"]),
+        skippedUser(3, "torn", ["counters-missing", "assignment-missing"]),
         skippedUser(7, "shop-2", ["duplicate-user"], "shop"),
         skippedUser(8, "", ["no-customer", "no-username"], ""),
       ],
@@ -1136,7 +1136,7 @@ it.effect("counts only each customer's own vouchers, each one once, with one rea
         skipped: 2,
         reasons: [
           { reason: "ambiguous", count: 1 },
-          { reason: "download-moved", count: 1 },
+          { reason: "counters-missing", count: 1 },
         ],
       },
       {
@@ -1153,7 +1153,7 @@ it.effect("counts only each customer's own vouchers, each one once, with one rea
       skipped: 2,
       reasons: [
         { reason: "ambiguous", count: 1 },
-        { reason: "download-moved", count: 1 },
+        { reason: "counters-missing", count: 1 },
       ],
     });
   }).pipe(Effect.provide(layer)),

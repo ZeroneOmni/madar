@@ -6,6 +6,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { VoucherQuery, VoucherMutation } from "@madar/contracts";
 import * as ServerConfig from "../config.ts";
 import * as RouterApi from "../routers/RouterApi.ts";
+import * as RouterFtp from "../routers/RouterFtp.ts";
 import * as RouterSftp from "../routers/RouterSftp.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as VoucherStore from "./VoucherStore.ts";
@@ -14,10 +15,16 @@ import * as VoucherSnapshotReader from "./VoucherSnapshotReader.ts";
 import * as VoucherSnapshotSync from "./VoucherSnapshotSync.ts";
 import { routerFixture } from "./routerFixture.ts";
 
-// The fixture router has no SSH; router database copies fail fast instead of dialing port 22.
+// The fixture router has no FTP or SSH; router database copies fail fast instead of dialing out.
 const snapshots = VoucherSnapshotSync.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      Layer.succeed(
+        RouterFtp.RouterFtp,
+        RouterFtp.RouterFtp.of({
+          connect: () => Effect.fail(new RouterFtp.RouterFtpError({ reason: "off" })),
+        }),
+      ),
       Layer.succeed(
         RouterSftp.RouterSftp,
         RouterSftp.RouterSftp.of({

@@ -12,8 +12,10 @@ import type { VoucherQuery, VoucherScope } from "@madar/contracts";
 import * as ServerConfig from "../config.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as RouterApi from "../routers/RouterApi.ts";
+import * as RouterFtp from "../routers/RouterFtp.ts";
 import * as RouterSftp from "../routers/RouterSftp.ts";
-import { sftpFixture } from "../routers/sftpFixture.ts";
+import { ftpFixture } from "../routers/ftpFixture.ts";
+import { closedPort, sftpFixture } from "../routers/sftpFixture.ts";
 import * as VoucherService from "./VoucherService.ts";
 import * as VoucherSnapshotReader from "./VoucherSnapshotReader.ts";
 import * as VoucherSnapshotSync from "./VoucherSnapshotSync.ts";
@@ -34,7 +36,7 @@ const base = VoucherStore.layer.pipe(
 /** One Madar process: in-memory copy state starts empty, persisted state carries over. */
 const madarProcess = VoucherService.layer.pipe(
   Layer.provideMerge(VoucherSnapshotSync.layer),
-  Layer.provide(Layer.merge(RouterSftp.layer, VoucherSnapshotReader.layer)),
+  Layer.provide(Layer.mergeAll(RouterFtp.layer, RouterSftp.layer, VoucherSnapshotReader.layer)),
 );
 const inProcess = <A, E>(
   effect: Effect.Effect<
@@ -571,25 +573,12 @@ it.effect("retries a busy copy that skipped vouchers and keeps each one's last g
     holder.files = files;
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "madar-router-db-" });
-    /** A busy copy in which one voucher's session counters ran ahead of its user row. */
-    const serveMoved = (id: number) => {
-      const filename = path.join(directory, `moved-${id}`);
+    /** A busy copy whose user row for one voucher names a package row it does not hold yet. */
+    const serveTorn = (id: number) => {
+      const filename = path.join(directory, `torn-${id}`);
       writeRouterDatabase(filename, {
         profiles: [{ id: 10, name: "Day" }],
-        users: renewed.map((user) =>
-          user.id === id
-            ? {
-                ...user,
-                assignments: [
-                  {
-                    ...user.assignments[0]!,
-                    counters: [{ download: 150, upload: 50, uptime: 330 }],
-                  },
-                  user.assignments[1]!,
-                ],
-              }
-            : user,
-        ),
+        users: renewed.map((user) => (user.id === id ? { ...user, current: 999 } : user)),
       });
       files.set(FILE, { data: NodeFS.readFileSync(filename), mtime: 1_700_000_000 });
       writes = 1;
@@ -602,7 +591,7 @@ it.effect("retries a busy copy that skipped vouchers and keeps each one's last g
           const rows = (yield* vouchers.list(query(scope))).items;
           return rows.map((row) => [row.username, row.package?.capturedAt ?? null]);
         });
-        serveMoved(3);
+        serveTorn(3);
         yield* vouchers.sync(scope, "owner");
         const first = yield* snapshots.settled(scope);
         expect(first).toMatchObject({
@@ -612,12 +601,12 @@ it.effect("retries a busy copy that skipped vouchers and keeps each one's last g
             matched: 2,
             kept: 0,
             skipped: 1,
-            reasons: [{ reason: "uptime-moved", count: 1 }],
+            reasons: [{ reason: "assignment-missing", count: 1 }],
           },
         });
         expect(first.scheduledAt).not.toBeNull();
         // The next copy reads voucher 3 but not voucher 1, which keeps the first copy's value.
-        serveMoved(1);
+        serveTorn(1);
         yield* TestClock.adjust("45 seconds");
         const second = yield* snapshots.settled(scope);
         expect(second).toMatchObject({
@@ -631,7 +620,7 @@ it.effect("retries a busy copy that skipped vouchers and keeps each one's last g
           ["voucher-0003", second.capturedAt],
         ]);
         // The third attempt is the last one, whatever it skips.
-        serveMoved(2);
+        serveTorn(2);
         yield* TestClock.adjust("45 seconds");
         const third = yield* snapshots.settled(scope);
         expect(third).toMatchObject({
@@ -645,6 +634,203 @@ it.effect("retries a busy copy that skipped vouchers and keeps each one's last g
           ["voucher-0003", third.capturedAt],
         ]);
         expect(ssh.connections()).toBe(3);
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(base)),
+);
+
+it.effect("reads online vouchers whose package counters ran ahead of their user rows", () =>
+  Effect.gen(function* () {
+    const start = Date.parse("2026-11-24T08:00:00Z") / 1000;
+    // A live copy read each user row a few minutes before the counter rows of its sessions.
+    const online = (id: number, counters: number, previous?: number) => ({
+      id,
+      username: `voucher-${String(id).padStart(4, "0")}`,
+      download: 200,
+      upload: 100,
+      uptime: 600,
+      current: 100 + id,
+      profileName: "Day",
+      start,
+      assignments: [
+        {
+          id: 100 + id,
+          profileId: 10,
+          activated: start,
+          counters: [{ download: counters, upload: 100, uptime: 660 }],
+        },
+        ...(previous === undefined
+          ? []
+          : [
+              {
+                id: 90 + id,
+                profileId: 10,
+                activated: start - 4 * 86_400,
+                counters: [{ download: previous, upload: 0, uptime: 0 }],
+              },
+            ]),
+      ],
+    });
+    const { router, scope } = yield* harness({}, [
+      online(1, 260),
+      online(2, 180, 50),
+      online(3, 260),
+    ]);
+    // Madar saw voucher 3 unused, so its own baseline counts that package exactly.
+    Object.assign(router.users.get("*3")!, {
+      "download-used": "0",
+      "upload-used": "0",
+      "uptime-used": "0s",
+      "last-seen": "never",
+    });
+    yield* inProcess(
+      Effect.gen(function* () {
+        const vouchers = yield* VoucherService.VoucherService;
+        const snapshots = yield* VoucherSnapshotSync.VoucherSnapshotSync;
+        yield* vouchers.sync(scope, "owner");
+        expect(yield* snapshots.settled(scope)).toMatchObject({
+          outcome: "accepted",
+          result: { matched: 3, kept: 0, skipped: 0, reasons: [] },
+        });
+        const rows = new Map(
+          (yield* vouchers.list(query(scope))).items.map((row) => [row.id, row]),
+        );
+        // Its only package: counted from the live counters, as once it is offline.
+        expect(rows.get("*1")!.remaining).toMatchObject({ basis: "only-package" });
+        // A renewed voucher keeps the fresher package counters.
+        expect(rows.get("*2")!.remaining).toMatchObject({ basis: "router-database" });
+        expect(rows.get("*2")!.package).toMatchObject({ download: 180, uptime: 660 });
+        // A copy never replaces a baseline Madar recorded itself.
+        expect(rows.get("*3")!.remaining.basis).toBe("new");
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(base)),
+);
+
+it.effect("copies over FTP first and falls back to SFTP when FTP is off or fails", () =>
+  Effect.gen(function* () {
+    const { files, ssh, router, scope, copies, fs } = yield* harness();
+    const ftp = yield* Effect.acquireDisposable(Effect.promise(() => ftpFixture(files)));
+    // Drops the data connection after 4 KiB: the partial copy must not block the SFTP one.
+    const cut = yield* Effect.acquireDisposable(
+      Effect.promise(() => ftpFixture(files, { cutAfter: 4096 })),
+    );
+    router.ftp.disabled = "false";
+    router.ftp.port = String(ftp.port);
+    yield* inProcess(
+      Effect.gen(function* () {
+        const vouchers = yield* VoucherService.VoucherService;
+        const snapshots = yield* VoucherSnapshotSync.VoucherSnapshotSync;
+        yield* vouchers.sync(scope, "owner");
+        expect(yield* snapshots.settled(scope)).toMatchObject({
+          outcome: "accepted",
+          transport: "ftp",
+          ftpFallback: null,
+          hostKey: null,
+        });
+        expect(ssh.connections()).toBe(0);
+        expect(ftp.retrievals()).toBeGreaterThan(0);
+        expect((yield* vouchers.list(query(scope))).items[0]!.package).toMatchObject({
+          download: 200,
+        });
+        router.ftp.port = String(cut.port);
+        yield* snapshots.start(scope, "owner");
+        expect(yield* snapshots.settled(scope)).toMatchObject({
+          outcome: "accepted",
+          failure: null,
+          transport: "sftp",
+          ftpFallback: "failed",
+        });
+        expect(cut.retrievals()).toBeGreaterThan(0);
+        expect(ssh.connections()).toBe(1);
+        expect(yield* fs.readDirectory(copies)).toEqual([]);
+        router.ftp.disabled = "true";
+        yield* snapshots.start(scope, "owner");
+        expect(yield* snapshots.settled(scope)).toMatchObject({
+          outcome: "accepted",
+          transport: "sftp",
+          ftpFallback: "off",
+        });
+        expect(ssh.connections()).toBe(2);
+      }),
+    );
+    // The last copy's route survives a restart, for the hint in Connections.
+    const restarted = yield* inProcess(
+      Effect.flatMap(VoucherSnapshotSync.VoucherSnapshotSync, (snapshots) =>
+        snapshots.status({ router: scope.router }),
+      ),
+    );
+    expect(restarted).toMatchObject({ transport: "sftp", ftpFallback: "off" });
+  }).pipe(Effect.scoped, Effect.provide(base)),
+);
+
+it.effect(
+  "reports FTP off when nothing accepts it, and tries SFTP when FTP misses or cuts the file",
+  () =>
+    Effect.gen(function* () {
+      const { files, ssh, router, scope } = yield* harness();
+      // FTP answers 550 for a path it will not serve, though SFTP can read it.
+      const empty = yield* Effect.acquireDisposable(Effect.promise(() => ftpFixture(new Map())));
+      // Drops the header read before 100 bytes, so it looks like a file that is not SQLite.
+      const cut = yield* Effect.acquireDisposable(
+        Effect.promise(() => ftpFixture(files, { cutAfter: 50 })),
+      );
+      router.ftp.disabled = "false";
+      // The service list says FTP is on, but its port refuses connections.
+      router.ftp.port = String(yield* Effect.promise(closedPort));
+      yield* inProcess(
+        Effect.gen(function* () {
+          const snapshots = yield* VoucherSnapshotSync.VoucherSnapshotSync;
+          yield* snapshots.start(scope, "owner");
+          expect(yield* snapshots.settled(scope)).toMatchObject({
+            outcome: "accepted",
+            transport: "sftp",
+            ftpFallback: "off",
+          });
+          expect(ssh.connections()).toBe(1);
+          for (const [index, fallback] of [empty, cut].entries()) {
+            router.ftp.port = String(fallback.port);
+            yield* snapshots.start(scope, "owner");
+            expect(yield* snapshots.settled(scope)).toMatchObject({
+              outcome: "accepted",
+              failure: null,
+              transport: "sftp",
+              ftpFallback: "failed",
+            });
+            expect(ssh.connections()).toBe(index + 2);
+          }
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(base)),
+);
+
+it.effect("keeps a whole FTP download as a busy copy when the router hangs up before verify", () =>
+  Effect.gen(function* () {
+    const { files, ssh, router, scope, copies, fs } = yield* harness();
+    // The header read, then the download: the control connection drops after the second.
+    const ftp = yield* Effect.acquireDisposable(
+      Effect.promise(() => ftpFixture(files, { hangUpAfter: 2 })),
+    );
+    router.ftp.disabled = "false";
+    router.ftp.port = String(ftp.port);
+    yield* inProcess(
+      Effect.gen(function* () {
+        const vouchers = yield* VoucherService.VoucherService;
+        const snapshots = yield* VoucherSnapshotSync.VoucherSnapshotSync;
+        yield* vouchers.sync(scope, "owner");
+        expect(yield* snapshots.settled(scope)).toMatchObject({
+          outcome: "accepted",
+          failure: null,
+          capturedBusy: true,
+          transport: "ftp",
+          ftpFallback: null,
+        });
+        expect(ftp.retrievals()).toBe(2);
+        expect(ssh.connections()).toBe(0);
+        expect((yield* vouchers.list(query(scope))).items[0]!.package).toMatchObject({
+          download: 200,
+        });
+        expect(yield* fs.readDirectory(copies)).toEqual([]);
       }),
     );
   }).pipe(Effect.scoped, Effect.provide(base)),

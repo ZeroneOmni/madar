@@ -138,7 +138,7 @@ it.live("never selects password, registration key or wireless key columns", () =
   }),
 );
 
-it.live("skips users whose package counters exceed their lifetime counters", () =>
+it.live("reads users whose package counters ran ahead of their lifetime counters", () =>
   withFile(
     {
       profiles: [{ id: 10, name: "Day" }],
@@ -165,10 +165,16 @@ it.live("skips users whose package counters exceed their lifetime counters", () 
     (filename) =>
       Effect.gen(function* () {
         const reader = yield* VoucherSnapshotReader.VoucherSnapshotReader;
-        expect(yield* reader.read(filename)).toEqual({
-          users: [],
-          skipped: [{ id: 1, customer: "admin", username: "torn", reasons: ["download-moved"] }],
-        });
+        const { users, skipped } = yield* reader.read(filename);
+        expect(skipped).toEqual([]);
+        // A live copy read the user row before the newer counter rows; lifetime covers them.
+        expect(users).toMatchObject([
+          {
+            username: "torn",
+            lifetime: { download: 2 * GiB, upload: 0, uptime: 0 },
+            current: { id: 1, usage: { download: 2 * GiB } },
+          },
+        ]);
       }),
   ),
 );
@@ -451,7 +457,7 @@ it.live("reads tables whose indexes were torn by a write during the copy", () =>
   ),
 );
 
-it.live("names each user a torn copy skips and why, and reads the rest", () =>
+it.live("reads users whose sessions went on while a torn copy ran", () =>
   withFile(
     tornCopy(
       // Sessions of the even users went on while the copy ran; their user rows are older.
@@ -462,15 +468,12 @@ it.live("names each user a torn copy skips and why, and reads the rest", () =>
       Effect.gen(function* () {
         const reader = yield* VoucherSnapshotReader.VoucherSnapshotReader;
         const { users, skipped } = yield* reader.read(filename);
-        expect(users.map((user) => user.id).every((id) => id % 2 === 1)).toBe(true);
-        expect(users).toHaveLength(150);
-        expect(skipped).toHaveLength(150);
-        expect(skipped[0]).toEqual({
-          id: 2,
-          customer: "admin",
-          username: "card-0002",
-          reasons: ["uptime-moved"],
-        });
+        expect(skipped).toEqual([]);
+        expect(users).toHaveLength(300);
+        const even = users.find((user) => user.id === 2)!;
+        expect(even.lifetime.uptime).toBe(90);
+        expect(even.current?.usage.uptime).toBe(90);
+        expect(users.find((user) => user.id === 3)!.lifetime.uptime).toBe(60);
       }),
   ),
 );
