@@ -236,6 +236,19 @@ interface Baseline {
   first_login_checked_through: string | null;
   first_login_attempted_at: string | null;
 }
+/** Baseline sources that count the live counters exactly; see `b_exact` in rowsSql. */
+const exactSources = new Set(["activation", "new", "only-package"]);
+interface Snapshot {
+  profile: string;
+  download: number;
+  upload: number;
+  uptime: number;
+  life_download: number;
+  life_upload: number;
+  life_uptime: number;
+  started_at: string | null;
+  ends_at: string | null;
+}
 type Previous = RouterColumns & { id: string };
 const unused = (voucher: RouterVoucher) =>
   voucher.lastSeen === "never" &&
@@ -299,6 +312,10 @@ joined AS (
     CASE WHEN s.kept_captured_at IS NULL THEN params.captured_busy ELSE s.kept_busy END
       AS captured_busy,
     max(v.observed_at, COALESCE(params.synced_at, '')) AS seen_at,
+    COALESCE(NULLIF(v.profile, ''), e.profile, '') AS eff_profile,
+    e.profile AS e_profile, e.source AS e_source, e.started_at AS e_started_at,
+    e.ends_at AS e_ends_at, e.download AS e_download, e.upload AS e_upload, e.uptime AS e_uptime,
+    e.captured_at AS e_captured_at, COALESCE(e.captured_busy, 0) AS e_captured_busy,
     q.name IS NOT NULL AS q_known, q.validity AS q_validity, q.starts_at AS q_starts_at,
     q.price AS q_price, q.q_transfer, q.q_download, q.q_upload, q.q_uptime, q.q_unclear,
     COALESCE(q.q_transfer, 0) || ':' || COALESCE(q.q_download, 0) || ':'
@@ -316,7 +333,9 @@ joined AS (
   FROM voucher_cache v ${ids ? "" : "NOT INDEXED"}
   JOIN params ON v.router_key = params.router_key AND v.customer = params.customer
     ${ids ? `AND v.id IN (${Array.from({ length: ids }, () => "?").join(", ")})` : ""}
-  LEFT JOIN quota q ON q.name = v.profile
+  LEFT JOIN voucher_ended_packages e ON e.router_key = v.router_key AND e.customer = v.customer
+    AND e.api_id = v.id AND e.username = v.username AND v.profile = ''
+  LEFT JOIN quota q ON q.name = COALESCE(NULLIF(v.profile, ''), e.profile, '')
   LEFT JOIN voucher_baselines b ON b.router_key = v.router_key AND b.customer = v.customer
     AND b.username = v.username AND b.router_id = v.id AND b.profile = v.profile
   LEFT JOIN voucher_db_snapshots s ON s.router_key = v.router_key AND s.customer = v.customer
@@ -423,38 +442,78 @@ reasoned AS (
     END AS valid_until,
     CASE WHEN use_copy THEN CASE WHEN s_live THEN 'router-database-live' ELSE 'router-database' END
       ELSE COALESCE(b_source, '') END AS rem_basis,
-    CASE WHEN b_exact THEN u_transfer WHEN s_ok THEN p_download + p_upload END AS pkg_used,
-    CASE WHEN b_exact THEN u_download WHEN s_ok THEN p_download END AS pkg_download,
-    CASE WHEN b_exact THEN u_upload WHEN s_ok THEN p_upload END AS pkg_upload,
-    CASE WHEN b_exact THEN u_uptime WHEN s_ok THEN p_uptime END AS pkg_uptime,
-    CASE WHEN b_exact THEN CASE q_starts_at WHEN 'now' THEN b_activated_at ELSE first_login_at END
+    CASE WHEN profile = '' AND e_profile IS NOT NULL AND q_known AND limits_synced AND NOT q_unclear THEN
+      CASE
+        WHEN q_transfer IS NOT NULL AND e_download IS NOT NULL AND e_upload IS NOT NULL
+          AND e_download + e_upload >= q_transfer THEN 'transfer'
+        WHEN q_download IS NOT NULL AND e_download IS NOT NULL AND e_download >= q_download THEN 'download'
+        WHEN q_upload IS NOT NULL AND e_upload IS NOT NULL AND e_upload >= q_upload THEN 'upload'
+        WHEN q_uptime IS NOT NULL AND e_uptime IS NOT NULL AND e_uptime >= q_uptime THEN 'uptime'
+        ELSE '' END
+      ELSE '' END AS ended_quota_kind,
+    CASE WHEN profile = '' AND e_profile IS NOT NULL THEN
+      COALESCE(e_ends_at,
+        CASE WHEN q_validity > 0 AND e_started_at IS NOT NULL
+          THEN datetime(unixepoch(e_started_at) + q_validity, 'unixepoch') END)
+    END AS ended_until,
+    -- A copy's end time may be when a quota ran out, so expiry is judged from the validity.
+    CASE WHEN profile = '' AND e_profile IS NOT NULL AND q_validity > 0 THEN
+      COALESCE(CASE WHEN e_started_at IS NOT NULL
+          THEN datetime(unixepoch(e_started_at) + q_validity, 'unixepoch') END, e_ends_at)
+    END AS ended_valid_until,
+    CASE WHEN profile = '' AND e_profile IS NOT NULL AND e_download IS NOT NULL AND e_upload IS NOT NULL
+        THEN e_download + e_upload
+      WHEN b_exact THEN u_transfer WHEN s_ok THEN p_download + p_upload END AS pkg_used,
+    CASE WHEN profile = '' AND e_profile IS NOT NULL AND e_download IS NOT NULL AND e_upload IS NOT NULL
+        THEN e_download
+      WHEN b_exact THEN u_download WHEN s_ok THEN p_download END AS pkg_download,
+    CASE WHEN profile = '' AND e_profile IS NOT NULL AND e_download IS NOT NULL AND e_upload IS NOT NULL
+        THEN e_upload
+      WHEN b_exact THEN u_upload WHEN s_ok THEN p_upload END AS pkg_upload,
+    CASE WHEN profile = '' AND e_profile IS NOT NULL AND e_download IS NOT NULL AND e_upload IS NOT NULL
+        THEN COALESCE(e_uptime, 0)
+      WHEN b_exact THEN u_uptime WHEN s_ok THEN p_uptime END AS pkg_uptime,
+    CASE WHEN profile = '' AND e_profile IS NOT NULL THEN e_started_at
+      WHEN b_exact THEN CASE q_starts_at WHEN 'now' THEN b_activated_at ELSE first_login_at END
       WHEN s_ok THEN s_started_at END AS pkg_start,
-    CASE WHEN NOT b_exact AND s_ok THEN 1 ELSE 0 END AS pkg_copied
+    CASE WHEN profile = '' AND e_profile IS NOT NULL THEN CASE WHEN e_source = 'router-database' THEN 1 ELSE 0 END
+      WHEN NOT b_exact AND s_ok THEN 1 ELSE 0 END AS pkg_copied
   FROM measured
 ),
 timed AS (
   SELECT *,
-    CASE WHEN valid_until IS NOT NULL THEN max(0, unixepoch(valid_until) - now) END AS time_left
+    CASE WHEN valid_until IS NOT NULL THEN max(0, unixepoch(valid_until) - now) END AS time_left,
+    COALESCE(unixepoch(ended_valid_until) <= now, 0) AS ended_expired,
+    COALESCE(unixepoch(ended_until) <= now, 0) AS ended_past
   FROM reasoned
 ),
 ranked AS (
   SELECT *,
     CASE
-      WHEN profile = '' OR rem_reason != '' THEN NULL
+      WHEN profile = '' THEN CASE WHEN e_profile IS NOT NULL THEN 0 ELSE NULL END
+      WHEN rem_reason != '' THEN NULL
       WHEN NOT has_quota AND q_validity = 0 THEN 2
       ELSE min(COALESCE(data_ratio, 1), CASE WHEN not_started THEN 1
         ELSE COALESCE(time_left * 1.0 / q_validity, 1) END)
     END AS rem_key,
     CASE
+      WHEN profile = '' AND e_profile IS NOT NULL THEN
+        CASE WHEN ended_quota_kind != '' THEN ended_quota_kind
+          WHEN ended_expired THEN 'validity'
+          ELSE '' END
       WHEN time_left IS NOT NULL AND time_left * 1.0 / q_validity < COALESCE(data_ratio, 9) THEN 'validity'
       WHEN data_ratio IS NULL THEN CASE WHEN q_validity > 0 THEN 'validity' ELSE '' END
       WHEN left_transfer * 1.0 / q_transfer = data_ratio THEN 'transfer'
       WHEN left_download * 1.0 / q_download = data_ratio THEN 'download'
       WHEN left_upload * 1.0 / q_upload = data_ratio THEN 'upload'
       ELSE 'uptime' END AS rem_kind,
-    CASE WHEN pkg_copied THEN s_ends_at ELSE valid_until END AS pkg_end,
-    CASE WHEN use_copy OR (s_stale AND b_source IS NULL) THEN captured_at END AS rem_captured,
-    CASE WHEN use_copy OR (s_stale AND b_source IS NULL) THEN captured_busy ELSE 0 END
+    -- A finished package never shows a planned end that has not come yet.
+    CASE WHEN profile = '' AND e_profile IS NOT NULL THEN CASE WHEN ended_past THEN ended_until END
+      WHEN pkg_copied THEN s_ends_at ELSE valid_until END AS pkg_end,
+    CASE WHEN profile = '' AND e_profile IS NOT NULL AND e_source = 'router-database' THEN e_captured_at
+      WHEN use_copy OR (s_stale AND b_source IS NULL) THEN captured_at END AS rem_captured,
+    CASE WHEN profile = '' AND e_profile IS NOT NULL AND e_source = 'router-database' THEN e_captured_busy
+      WHEN use_copy OR (s_stale AND b_source IS NULL) THEN captured_busy ELSE 0 END
       AS rem_captured_busy
   FROM timed
 )`;
@@ -463,7 +522,7 @@ const sortKeys: Record<VoucherSortField, string> = {
   username: "username_key",
   comment: "NULLIF(lower(comment), '')",
   state: "CASE WHEN disabled THEN 2 WHEN active_sessions > 0 THEN 0 ELSE 1 END",
-  profile: "NULLIF(lower(profile), '')",
+  profile: "NULLIF(lower(COALESCE(NULLIF(profile, ''), last_profile)), '')",
   remaining: "rem_key",
   dataUsed: "download_used + upload_used",
   uptime: "uptime_used",
@@ -568,7 +627,7 @@ const statusFilters: Record<VoucherQuery["status"], string> = {
   enabled: "disabled = 0",
   disabled: "disabled = 1",
   online: "active_sessions > 0",
-  unassigned: "profile = ''",
+  unassigned: "profile = '' AND last_profile = ''",
   low: `rem_key > 0 AND rem_key < 2 AND (data_ratio <= ${VOUCHER_NEARLY_ENDED.ratio} OR time_left <= ${VOUCHER_NEARLY_ENDED.seconds})`,
   ended: "rem_key = 0",
   unknown: "rem_reason != ''",
@@ -586,12 +645,20 @@ const toRow = (
   fields: VoucherRow["fields"],
 ): VoucherRow => {
   const observedAt = str(row.observed_at);
+  const lastProfile = row.profile === "" ? str(row.e_profile) : "";
+  const ended = row.profile === "" && lastProfile !== "";
   const reason = str(row.rem_reason) as VoucherRow["remaining"]["reason"];
   const kind = str(row.rem_kind) as VoucherRow["remaining"]["kind"];
   const key = num(row.rem_key);
   const state: VoucherRow["remaining"]["state"] =
     row.profile === ""
-      ? "none"
+      ? lastProfile
+        ? str(row.ended_quota_kind)
+          ? "used-up"
+          : bool(row.ended_expired)
+            ? "expired"
+            : "ended"
+        : "none"
       : reason
         ? "unknown"
         : key === 2
@@ -606,17 +673,25 @@ const toRow = (
                 ? "ends"
                 : "left";
   const amounts: Record<string, [unknown, unknown]> = {
-    transfer: [row.left_transfer, row.q_transfer],
-    download: [row.left_download, row.q_download],
-    upload: [row.left_upload, row.q_upload],
-    uptime: [row.left_uptime, row.q_uptime],
-    validity: [row.not_started ? row.q_validity : row.time_left, row.q_validity],
+    transfer: [ended ? 0 : row.left_transfer, row.q_transfer],
+    download: [ended ? 0 : row.left_download, row.q_download],
+    upload: [ended ? 0 : row.left_upload, row.q_upload],
+    uptime: [ended ? 0 : row.left_uptime, row.q_uptime],
+    validity: [ended ? 0 : row.not_started ? row.q_validity : row.time_left, row.q_validity],
   };
   const known = state !== "none" && state !== "unknown" && state !== "unlimited";
-  const [amount, limit] = known ? (amounts[kind] ?? [null, null]) : [null, null];
+  const [amount, limit] = known
+    ? (amounts[kind] ?? (ended ? [0, null] : [null, null]))
+    : [null, null];
   const validity = num(row.q_validity);
-  const endsAt = known ? str(row.valid_until) || null : null;
-  const basis = str(row.rem_basis) as VoucherRow["remaining"]["basis"];
+  const endsAt = !known
+    ? null
+    : ended
+      ? (bool(row.ended_past) && str(row.ended_until)) || null
+      : str(row.valid_until) || null;
+  const basis = (
+    ended ? (str(row.e_source) === "router-database" ? "router-database" : "") : str(row.rem_basis)
+  ) as VoucherRow["remaining"]["basis"];
   const sharedUsers = bool(row.shared_users_unlimited) ? "unlimited" : num(row.shared_users);
   return {
     id: str(row.id),
@@ -627,6 +702,7 @@ const toRow = (
     active: bool(row.active),
     incomplete: bool(row.incomplete),
     profile: str(row.profile),
+    lastProfile,
     sharedUsers,
     download: num(row.download_used),
     upload: num(row.upload_used),
@@ -688,9 +764,12 @@ const toRow = (
             uptime: num(row.pkg_uptime) ?? 0,
             startedAt: str(row.pkg_start) || null,
             endsAt: str(row.pkg_end) || null,
-            estimated: bool(row.pkg_copied) && bool(row.s_live),
-            capturedAt: bool(row.pkg_copied) ? str(row.captured_at) : null,
-            capturedBusy: bool(row.pkg_copied) && bool(row.captured_busy),
+            estimated: !ended && bool(row.pkg_copied) && bool(row.s_live),
+            capturedAt: bool(row.pkg_copied)
+              ? str(ended ? row.e_captured_at : row.captured_at) || null
+              : null,
+            capturedBusy:
+              bool(row.pkg_copied) && bool(ended ? row.e_captured_busy : row.captured_busy),
           },
     fields,
   };
@@ -964,7 +1043,7 @@ const make = Effect.gen(function* () {
       for (const table of madarTables)
         yield* sql`UPDATE ${sql(table)} SET username = ${`\u0000${voucher.id}`} WHERE router_key = ${key}
           AND customer = ${scope.customer} AND username = ${from} AND router_id = ${voucher.id}`;
-    for (const { voucher } of renamed)
+    for (const { voucher } of renamed) {
       for (const table of madarTables) {
         // Rows left under the new name belong to a voucher that no longer exists.
         yield* sql`DELETE FROM ${sql(table)} WHERE router_key = ${key} AND customer = ${scope.customer}
@@ -972,6 +1051,9 @@ const make = Effect.gen(function* () {
         yield* sql`UPDATE ${sql(table)} SET username = ${voucher.username} WHERE router_key = ${key}
           AND customer = ${scope.customer} AND username = ${`\u0000${voucher.id}`} AND router_id = ${voucher.id}`;
       }
+      yield* sql`UPDATE voucher_ended_packages SET username = ${voucher.username}
+        WHERE router_key = ${key} AND customer = ${scope.customer} AND api_id = ${voucher.id}`;
+    }
     for (let start = 0; start < changed.length; start += 100) {
       const rows = changed.slice(start, start + 100).map((voucher) => ({
         router_key: key,
@@ -996,10 +1078,19 @@ const make = Effect.gen(function* () {
     }
     const recorded: Record<string, string | number | null>[] = [];
     const invalidated: string[] = [];
+    const newlyEnded: {
+      voucher: RouterVoucher;
+      oldProfile: string;
+      baseline: Baseline | undefined;
+    }[] = [];
+    const reactivated: string[] = [];
     for (const voucher of touched) {
       const old = previous.get(voucher.id);
       const stored = baselines.get(voucher.username);
       const baseline = stored?.router_id === voucher.id ? stored : undefined;
+      if (voucher.profile !== "") reactivated.push(voucher.id);
+      else if (old && typeof old.profile === "string" && old.profile !== "")
+        newlyEnded.push({ voucher, oldProfile: old.profile, baseline });
       const counters = {
         download: voucher.download ?? 0,
         upload: voucher.upload ?? 0,
@@ -1098,6 +1189,79 @@ const make = Effect.gen(function* () {
     }
     for (let start = 0; start < recorded.length; start += 100)
       yield* sql`INSERT OR REPLACE INTO voucher_baselines ${sql.insert(recorded.slice(start, start + 100))}`;
+    if (newlyEnded.length > 0) {
+      const snapshots = new Map<string, Snapshot>();
+      const startsAt = new Map<string, string>();
+      for (let start = 0; start < newlyEnded.length; start += 100) {
+        const slice = newlyEnded.slice(start, start + 100);
+        for (const row of yield* sql<Snapshot & { api_id: string }>`SELECT api_id, profile,
+            download, upload, uptime, life_download, life_upload, life_uptime, started_at, ends_at
+            FROM voucher_db_snapshots WHERE router_key = ${key} AND customer = ${scope.customer}
+            AND ${sql.in(
+              "api_id",
+              slice.map((item) => item.voucher.id),
+            )}`)
+          snapshots.set(row.api_id, row);
+        for (const row of yield* sql<{ name: string; starts_at: string }>`SELECT name, starts_at
+            FROM voucher_profiles WHERE router_key = ${key} AND ${sql.in(
+              "name",
+              slice.map((item) => item.oldProfile),
+            )}`)
+          startsAt.set(row.name, row.starts_at);
+      }
+      const endedRows = newlyEnded.map(({ voucher, oldProfile, baseline }) => {
+        const own = baseline?.profile === oldProfile ? baseline : undefined;
+        const snap = snapshots.get(voucher.id);
+        const copied = snap?.profile === oldProfile ? snap : undefined;
+        // Same precedence as rowsSql: Madar's exact start, then the copy, then an estimate.
+        const parsed = voucher.download !== null && voucher.upload !== null;
+        const counted =
+          own && parsed && (exactSources.has(own.source) || !copied) ? own : undefined;
+        const rolled = (live: number | null, life: number) =>
+          live !== null && live >= life ? live - life : 0;
+        const usage = counted
+          ? {
+              download: Math.max(0, voucher.download! - counted.download),
+              upload: Math.max(0, voucher.upload! - counted.upload),
+              uptime: voucher.uptime === null ? null : Math.max(0, voucher.uptime - counted.uptime),
+              started_at:
+                startsAt.get(oldProfile) === "now" ? counted.activated_at : counted.first_login_at,
+              ends_at: null,
+            }
+          : copied
+            ? {
+                download: copied.download + rolled(voucher.download, copied.life_download),
+                upload: copied.upload + rolled(voucher.upload, copied.life_upload),
+                uptime: copied.uptime + rolled(voucher.uptime, copied.life_uptime),
+                started_at: copied.started_at,
+                ends_at: copied.ends_at,
+              }
+            : { download: null, upload: null, uptime: null, started_at: null, ends_at: null };
+        return {
+          router_key: key,
+          customer: scope.customer,
+          api_id: voucher.id,
+          username: voucher.username,
+          profile: oldProfile,
+          source: "api",
+          ...usage,
+          captured_at: null,
+          captured_busy: 0,
+        };
+      });
+      for (let start = 0; start < endedRows.length; start += 100)
+        yield* sql`INSERT OR REPLACE INTO voucher_ended_packages ${sql.insert(endedRows.slice(start, start + 100))}`;
+      for (const row of endedRows)
+        yield* sql`UPDATE voucher_cache SET last_profile = ${row.profile}
+          WHERE router_key = ${key} AND customer = ${scope.customer} AND id = ${row.api_id}`;
+    }
+    for (let start = 0; start < reactivated.length; start += 100) {
+      const slice = reactivated.slice(start, start + 100);
+      yield* sql`DELETE FROM voucher_ended_packages WHERE router_key = ${key}
+        AND customer = ${scope.customer} AND ${sql.in("api_id", slice)}`;
+      yield* sql`UPDATE voucher_cache SET last_profile = '' WHERE router_key = ${key}
+        AND customer = ${scope.customer} AND last_profile != '' AND ${sql.in("id", slice)}`;
+    }
     yield* dropSnapshots(scope, invalidated);
     return signals;
   });
@@ -1151,6 +1315,8 @@ const make = Effect.gen(function* () {
       const ids = slice.map((row) => row.id);
       yield* dropSnapshots(scope, ids);
       yield* sql`DELETE FROM voucher_db_assignments WHERE router_key = ${key}
+        AND customer = ${scope.customer} AND ${sql.in("api_id", ids)}`;
+      yield* sql`DELETE FROM voucher_ended_packages WHERE router_key = ${key}
         AND customer = ${scope.customer} AND ${sql.in("api_id", ids)}`;
     }
   });
@@ -1261,7 +1427,7 @@ const make = Effect.gen(function* () {
         values.push(query.search);
       }
       if (query.profile) {
-        where.push("profile = ?");
+        where.push("COALESCE(NULLIF(profile, ''), last_profile) = ?");
         values.push(query.profile);
       }
       const status = statusFilters[query.status];
@@ -1533,7 +1699,8 @@ const make = Effect.gen(function* () {
   const remainingShown = Effect.fnUntraced(function* (key: string, customer: string) {
     const rows = yield* sql.unsafe<{ id: string; shown: string; unknown: number }>(
       `${rowsSql(0)} SELECT id, json_array(rem_reason, rem_basis, valid_until, not_started,
-        left_transfer, left_download, left_upload, left_uptime) AS shown,
+        left_transfer, left_download, left_upload, left_uptime,
+        e_profile, ended_quota_kind, ended_expired, ended_past, ended_until) AS shown,
         rem_reason != '' AS unknown FROM ranked`,
       [key, customer, yield* routerNowFor(key), yield* nowSeconds],
     );
@@ -1598,6 +1765,9 @@ const make = Effect.gen(function* () {
             names.set(username, (names.get(username) ?? 0) + 1);
           const snapshots = new Map<string, Record<string, string | number | null>>();
           const history = new Map<string, Record<string, string | number | null>>();
+          /** Packages the copy shows finished, and ones it still shows running (fill gaps only). */
+          const ended: Record<string, string | number | null>[] = [];
+          const endedRunning: Record<string, string | number | null>[] = [];
           const onlyPackages: Record<string, string | number | null>[] = [];
           const notOnly: string[] = [];
           /** Vouchers this copy read; only their rows change. */
@@ -1637,6 +1807,29 @@ const make = Effect.gen(function* () {
                 upload: item.usage.upload,
                 uptime: item.usage.uptime,
                 current: Number(item.id === user.current?.id),
+              });
+            // Only a voucher the API shows without a profile has an ended package. A copy that still
+            // shows one running predates the end, so it never replaces what a refresh recorded.
+            const running = user.current?.profile ? user.current : null;
+            const endedAssignment =
+              match.profile === ""
+                ? (running ?? user.assignments.find((item) => item.profile !== ""))
+                : undefined;
+            if (endedAssignment)
+              (endedAssignment === running ? endedRunning : ended).push({
+                router_key: key,
+                customer,
+                api_id: apiId,
+                username: user.username,
+                profile: endedAssignment.profile,
+                source: "router-database",
+                started_at: endedAssignment.startedAt,
+                ends_at: endedAssignment.endsAt,
+                download: endedAssignment.usage.download,
+                upload: endedAssignment.usage.upload,
+                uptime: endedAssignment.usage.uptime,
+                captured_at: copy.capturedAt,
+                captured_busy: Number(copy.busy),
               });
             if (!user.current) continue;
             if (match.last_seen_never) unused++;
@@ -1709,6 +1902,23 @@ const make = Effect.gen(function* () {
             "capture_ref",
           ]);
           yield* syncRows("voucher_db_assignments", key, customer, read, cachedIds, history, []);
+          for (const [rows, verb] of [
+            [ended, "INSERT OR REPLACE"],
+            [endedRunning, "INSERT OR IGNORE"],
+          ] as const)
+            for (let start = 0; start < rows.length; start += WRITE_BATCH) {
+              yield* sql`${sql.literal(verb)} INTO voucher_ended_packages ${sql.insert(
+                rows.slice(start, start + WRITE_BATCH),
+              )}`;
+              yield* breathe;
+            }
+          yield* sql`UPDATE voucher_cache SET last_profile = (SELECT e.profile
+              FROM voucher_ended_packages e WHERE e.router_key = voucher_cache.router_key
+                AND e.customer = voucher_cache.customer AND e.api_id = voucher_cache.id)
+            WHERE router_key = ${key} AND customer = ${customer} AND profile = ''
+              AND EXISTS (SELECT 1 FROM voucher_ended_packages e
+                WHERE e.router_key = voucher_cache.router_key AND e.customer = voucher_cache.customer
+                  AND e.api_id = voucher_cache.id AND e.profile != voucher_cache.last_profile)`;
           // A snapshot this copy did not read keeps its value and the times of the copy behind it.
           const previous = (yield* sql<{
             captured_at: string | null;

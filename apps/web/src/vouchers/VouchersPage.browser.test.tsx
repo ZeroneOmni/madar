@@ -88,3 +88,44 @@ it("sorts from the column header and keeps the choice for this device", async ()
     direction: "desc",
   });
 });
+
+it("shows the previous profile and ended state for finished vouchers, keeping No profile for unassigned ones", async () => {
+  const catalog = { customers: ["admin"], profiles: [], syncedAt: "2026-11-16T00:00:00Z" };
+  using _catalog = vi.spyOn(voucherClient, "catalog").mockResolvedValue(catalog);
+  using _sync = vi.spyOn(voucherClient, "sync").mockResolvedValue(catalog);
+  using _history = vi.spyOn(voucherClient, "history").mockResolvedValue([]);
+  using _list = vi.spyOn(voucherClient, "list").mockResolvedValue({
+    items: [
+      voucherRow({
+        id: "*1",
+        username: "finished-card",
+        profile: "",
+        lastProfile: "2GB",
+        remaining: {
+          state: "used-up",
+          reason: "",
+          kind: "transfer",
+          amount: 0,
+          limit: 2 * 1024 ** 3,
+          endsAt: null,
+          basis: "router-database",
+          capturedAt: "2026-11-16T00:00:00Z",
+          capturedBusy: false,
+        },
+      }),
+      voucherRow({ id: "*2", username: "bare-card", profile: "", lastProfile: "" }),
+    ],
+    total: 2,
+    syncedAt: catalog.syncedAt,
+    complete: true,
+  });
+  await using screen = await render(<VouchersPage />);
+  const finishedRow = screen.getByRole("row").filter({ hasText: "finished-card" });
+  await expect.element(finishedRow.getByText("2GB", { exact: true })).toBeVisible();
+  await expect.element(finishedRow.getByText("Used up", { exact: true })).toBeVisible();
+  await expect
+    .element(finishedRow.getByText("No profile", { exact: true }))
+    .not.toBeInTheDocument();
+  const bareRow = screen.getByRole("row").filter({ hasText: "bare-card" });
+  await expect.element(bareRow.getByText("No profile", { exact: true })).toBeVisible();
+});

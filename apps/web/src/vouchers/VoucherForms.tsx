@@ -326,7 +326,15 @@ export function VoucherInspector({
           </div>
           <dl className="grid grid-cols-2 gap-4 p-4">
             <Detail label={t("Profile")}>
-              <bdi>{voucher.profile || t("No profile")}</bdi>
+              {voucher.profile ? (
+                <bdi>{voucher.profile}</bdi>
+              ) : voucher.lastProfile ? (
+                <span className="text-muted-foreground">
+                  <bdi>{voucher.lastProfile}</bdi> · {t("Previous profile")}
+                </span>
+              ) : (
+                <span className="text-muted-foreground">{t("No profile")}</span>
+              )}
             </Detail>
             <Detail label={t("Customer")}>
               <bdi>{voucher.customer}</bdi>

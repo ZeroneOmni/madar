@@ -216,6 +216,11 @@ export const voucherArabic = {
   "valid {duration}": "صالحة {duration}",
   "Used up": "نفدت",
   Expired: "انتهت صلاحيتها",
+  Finished: "انتهت",
+  "Previous profile": "باقة سابقة",
+  "Previous profile. No active profile on the router.":
+    "باقة سابقة؛ لا توجد باقة نشطة على الراوتر حاليًا.",
+  "Last package ended on the router.": "انتهت آخر باقة لهذه القسيمة على الراوتر.",
   "Refresh customers and profiles to read this profile's limits.":
     "حدّث العملاء والباقات لقراءة حدود هذه الباقة.",
   "This profile has limits that apply only at certain times, or limits Madar could not read. Check the profile on the router.":

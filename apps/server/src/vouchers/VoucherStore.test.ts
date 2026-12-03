@@ -15,6 +15,8 @@ import VoucherAssignmentSnapshots from "../persistence/Migrations/005_VoucherAss
 import VoucherCopyTiming from "../persistence/Migrations/006_VoucherCopyTiming.ts";
 import VoucherOnlyPackage from "../persistence/Migrations/007_VoucherOnlyPackage.ts";
 import VoucherCopyKept from "../persistence/Migrations/008_VoucherCopyKept.ts";
+import VoucherCopyTransport from "../persistence/Migrations/009_VoucherCopyTransport.ts";
+import VoucherEndedPackages from "../persistence/Migrations/010_VoucherEndedPackages.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import { routerKey } from "../routers/RouterApi.ts";
 import * as VoucherStore from "./VoucherStore.ts";
@@ -501,6 +503,8 @@ it.effect("backfills the typed cache from the previous JSON rows for offline bro
         "006_VoucherCopyTiming": VoucherCopyTiming,
         "007_VoucherOnlyPackage": VoucherOnlyPackage,
         "008_VoucherCopyKept": VoucherCopyKept,
+        "009_VoucherCopyTransport": VoucherCopyTransport,
+        "010_VoucherEndedPackages": VoucherEndedPackages,
       }),
     });
     const store = yield* VoucherStore.VoucherStore;
@@ -1157,4 +1161,314 @@ it.effect("counts only each customer's own vouchers, each one once, with one rea
       ],
     });
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "recovers ended packages from router database assignments and filters them accurately",
+  () =>
+    Effect.gen(function* () {
+      const { store, find } = yield* setup;
+      yield* refresh(
+        store,
+        [
+          voucher("*1", "active-2g", { profile: "2GB" }),
+          voucher("*2", "used-up-2g", { profile: "", ...used(2 * GiB) }),
+          voucher("*3", "expired-day", { profile: "", ...used(GiB / 4) }),
+          voucher("*4", "detached-old", { profile: "", ...used(GiB / 4) }),
+          voucher("*5", "never-had", { profile: "" }),
+        ],
+        10,
+      );
+      yield* publish(store, 20, [
+        databaseUser(1, "active-2g", { profile: "2GB", used: 0 }),
+        {
+          id: 2,
+          customer: "admin",
+          username: "used-up-2g",
+          lifetime: usage(2 * GiB),
+          profile: "",
+          quotaSignature: "0:0:0:0",
+          current: null,
+          assignments: [
+            {
+              id: 20,
+              profile: "2GB",
+              assignedAt: "2026-11-20 09:00:00",
+              startedAt: "2026-11-20 10:00:00",
+              endsAt: "2026-12-20 10:00:00",
+              state: 2,
+              price: 3,
+              usage: usage(2 * GiB),
+            },
+          ],
+        },
+        {
+          id: 3,
+          customer: "admin",
+          username: "expired-day",
+          lifetime: usage(GiB / 4),
+          profile: "",
+          quotaSignature: "0:0:0:0",
+          current: null,
+          assignments: [
+            {
+              id: 30,
+              profile: "Day",
+              assignedAt: "2026-11-01 09:00:00",
+              startedAt: "2026-11-01 10:00:00",
+              endsAt: "2026-11-02 10:00:00",
+              state: 2,
+              price: 1,
+              usage: usage(GiB / 4),
+            },
+          ],
+        },
+        {
+          id: 4,
+          customer: "admin",
+          username: "detached-old",
+          lifetime: usage(GiB / 4),
+          profile: "",
+          quotaSignature: "0:0:0:0",
+          current: null,
+          assignments: [
+            {
+              id: 40,
+              profile: "Removed",
+              assignedAt: "2026-11-20 09:00:00",
+              startedAt: "2026-11-20 10:00:00",
+              endsAt: null,
+              state: 2,
+              price: 1,
+              usage: usage(GiB / 4),
+            },
+          ],
+        },
+        {
+          id: 5,
+          customer: "admin",
+          username: "never-had",
+          lifetime: usage(0),
+          profile: "",
+          quotaSignature: "0:0:0:0",
+          current: null,
+          assignments: [],
+        },
+      ]);
+
+      const usedUp = yield* find("used-up-2g");
+      expect(usedUp.profile).toBe("");
+      expect(usedUp.lastProfile).toBe("2GB");
+      // The copy's planned end is still ahead, so no end time is claimed for a used-up package.
+      expect(usedUp.remaining).toMatchObject({
+        state: "used-up",
+        kind: "transfer",
+        amount: 0,
+        endsAt: null,
+      });
+      expect(usedUp.package).toMatchObject({
+        download: 2 * GiB,
+        startedAt: "2026-11-20 10:00:00",
+        endsAt: null,
+      });
+
+      const expired = yield* find("expired-day");
+      expect(expired.profile).toBe("");
+      expect(expired.lastProfile).toBe("Day");
+      expect(expired.remaining).toMatchObject({
+        state: "expired",
+        kind: "validity",
+        amount: 0,
+        endsAt: "2026-11-02 10:00:00",
+      });
+
+      const detached = yield* find("detached-old");
+      expect(detached.profile).toBe("");
+      expect(detached.lastProfile).toBe("Removed");
+      expect(detached.remaining).toMatchObject({ state: "ended", amount: 0 });
+
+      const neverHad = yield* find("never-had");
+      expect(neverHad.profile).toBe("");
+      expect(neverHad.lastProfile).toBe("");
+      expect(neverHad.remaining).toMatchObject({ state: "none" });
+
+      // Profile filter includes both active and finished vouchers of that package.
+      expect(
+        (yield* store.list(query({ profile: "2GB" }))).items.map((row) => row.username),
+      ).toEqual(["active-2g", "used-up-2g"]);
+      // Ended status includes all finished vouchers; unassigned keeps only truly never-assigned ones.
+      expect(
+        (yield* store.list(query({ status: "ended" }))).items.map((row) => row.username),
+      ).toEqual(["detached-old", "expired-day", "used-up-2g"]);
+      expect(
+        (yield* store.list(query({ status: "unassigned" }))).items.map((row) => row.username),
+      ).toEqual(["never-had"]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "remembers the ended package on a live API profile-to-empty transition and clears it on renewal",
+  () =>
+    Effect.gen(function* () {
+      const { store, find } = yield* setup;
+      yield* refresh(store, [voucher("*1", "card-live", { profile: "2GB" })], 10);
+      // Voucher finishes its 2 GiB quota and RouterOS clears actual-profile.
+      yield* refresh(store, [voucher("*1", "card-live", { profile: "", ...used(2 * GiB) })], 20);
+      const ended = yield* find("card-live");
+      expect(ended.profile).toBe("");
+      expect(ended.lastProfile).toBe("2GB");
+      expect(ended.remaining).toMatchObject({ state: "used-up", kind: "transfer", amount: 0 });
+      // Renewing with a new profile clears lastProfile and restores active tracking.
+      yield* store.upsert(
+        scope,
+        voucher("*1", "card-live", { profile: "1GB", ...used(2 * GiB), observedAt: madarAt(30) }),
+        "2026-11-24 12:00:00",
+      );
+      const renewed = yield* find("card-live");
+      expect(renewed.profile).toBe("1GB");
+      expect(renewed.lastProfile).toBe("");
+      expect(renewed.remaining).toMatchObject({ state: "left", amount: GiB });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("keeps a refresh's ended package over a copy that still shows it running", () =>
+  Effect.gen(function* () {
+    const { store, find } = yield* setup;
+    yield* refresh(
+      store,
+      [voucher("*1", "finished"), voucher("*2", "renewed", { profile: "1GB" })],
+      10,
+    );
+    yield* refresh(
+      store,
+      [
+        voucher("*1", "finished", { profile: "", ...used(2 * GiB) }),
+        voucher("*2", "renewed", { profile: "1GB" }),
+      ],
+      20,
+    );
+    // The router database lags: the copy still shows the first package running, and shows no
+    // package for a voucher the API already shows renewed.
+    yield* publish(store, 30, [
+      databaseUser(1, "finished", { used: GiB }),
+      databaseUser(2, "renewed", { profile: "", current: null }),
+    ]);
+    expect(yield* find("finished")).toMatchObject({
+      lastProfile: "2GB",
+      remaining: { state: "used-up", basis: "" },
+      package: { download: 2 * GiB },
+    });
+    expect(yield* find("renewed")).toMatchObject({ profile: "1GB", lastProfile: "" });
+    expect((yield* store.list(query({ profile: "2GB" }))).items.map((row) => row.username)).toEqual(
+      ["finished"],
+    );
+    expect(
+      (yield* store.list(query({ sort: { field: "profile", direction: "asc" } }))).items.map(
+        (row) => row.username,
+      ),
+    ).toEqual(["renewed", "finished"]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("backfills ended packages from copied assignment history when upgrading", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const migrations = {
+      "001_LocalAuthentication": LocalAuthentication,
+      "002_Vouchers": Vouchers,
+      "003_VoucherColumns": VoucherColumns,
+      "004_VoucherFields": VoucherFields,
+      "005_VoucherAssignmentSnapshots": VoucherAssignmentSnapshots,
+      "006_VoucherCopyTiming": VoucherCopyTiming,
+      "007_VoucherOnlyPackage": VoucherOnlyPackage,
+      "008_VoucherCopyKept": VoucherCopyKept,
+      "009_VoucherCopyTransport": VoucherCopyTransport,
+    };
+    yield* Migrator.make({})({ loader: Migrator.fromRecord(migrations) });
+    const key = routerKey(scope.router);
+    const cached = (id: string, username: string, profile: string) => ({
+      router_key: key,
+      customer: "admin",
+      id,
+      username,
+      username_key: username,
+      comment: "",
+      disabled: 0,
+      active: 0,
+      incomplete: 0,
+      profile,
+      shared_users: 1,
+      shared_users_unlimited: 0,
+      download_used: GiB,
+      upload_used: 0,
+      uptime_used: 0,
+      last_seen: "2026-11-20 10:00:00",
+      last_seen_never: 0,
+      active_sessions: 0,
+      registration_date: null,
+      caller_id: "",
+      caller_id_bind: 0,
+      ip_address: "",
+      ipv6_dns: "",
+      ipv6_prefix: "",
+      wireless_enc_algo: "",
+      first_name: "",
+      last_name: "",
+      phone: "",
+      email: "",
+      location: "",
+      observed_at: madarAt(10),
+      first_seen_at: madarAt(10),
+      changed_at: madarAt(10),
+    });
+    yield* sql`INSERT INTO voucher_cache ${sql.insert([
+      cached("*1", "ended", ""),
+      cached("*2", "active", "1GB"),
+      cached("*3", "bare", ""),
+    ])}`;
+    const assignment = (apiId: string, id: number, profile: string, startedAt: string) => ({
+      router_key: key,
+      customer: "admin",
+      api_id: apiId,
+      db_assignment_id: id,
+      profile,
+      assigned_at: startedAt,
+      started_at: startedAt,
+      ends_at: null,
+      state: 2,
+      price: 1,
+      download: GiB,
+      upload: 0,
+      uptime: 0,
+      current: 0,
+    });
+    yield* sql`INSERT INTO voucher_db_assignments ${sql.insert([
+      assignment("*1", 1, "1GB", "2026-10-01 10:00:00"),
+      assignment("*1", 2, "2GB", "2026-11-01 10:00:00"),
+      assignment("*2", 3, "2GB", "2026-11-01 10:00:00"),
+    ])}`;
+    yield* Migrator.make({})({
+      loader: Migrator.fromRecord({
+        ...migrations,
+        "010_VoucherEndedPackages": VoucherEndedPackages,
+      }),
+    });
+    const store = yield* VoucherStore.VoucherStore;
+    yield* store.saveCatalog(key, catalog);
+    const rows = (yield* store.list(query())).items;
+    expect(rows.map((row) => [row.username, row.profile, row.lastProfile])).toEqual([
+      ["active", "1GB", ""],
+      ["bare", "", ""],
+      ["ended", "", "2GB"],
+    ]);
+    // Half of the 2 GiB quota and no validity: the router ended it for a reason Madar cannot see.
+    expect(rows[2]!.remaining).toMatchObject({ state: "ended", basis: "router-database" });
+    expect(
+      (yield* store.list(query({ status: "unassigned" }))).items.map((row) => row.username),
+    ).toEqual(["bare"]);
+  }).pipe(
+    Effect.provide(
+      VoucherStore.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    ),
+  ),
 );
