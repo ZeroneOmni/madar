@@ -765,16 +765,15 @@ it.effect("copies over FTP first and falls back to SFTP when FTP is off or fails
 );
 
 it.effect(
-  "reports FTP off when nothing accepts it, and trusts no other route for a missing file",
+  "reports FTP off when nothing accepts it, and tries SFTP when FTP misses or cuts the file",
   () =>
     Effect.gen(function* () {
-      const { ssh, router, scope } = yield* harness();
+      const { files, ssh, router, scope } = yield* harness();
+      // FTP answers 550 for a path it will not serve, though SFTP can read it.
       const empty = yield* Effect.acquireDisposable(Effect.promise(() => ftpFixture(new Map())));
-      // An SQLite-sized file that is not one: SFTP would serve the same bytes.
-      const garbage = yield* Effect.acquireDisposable(
-        Effect.promise(() =>
-          ftpFixture(new Map([[FILE, { data: Buffer.alloc(4096, 7), mtime: 1_700_000_000 }]])),
-        ),
+      // Drops the header read before 100 bytes, so it looks like a file that is not SQLite.
+      const cut = yield* Effect.acquireDisposable(
+        Effect.promise(() => ftpFixture(files, { cutAfter: 50 })),
       );
       router.ftp.disabled = "false";
       // The service list says FTP is on, but its port refuses connections.
@@ -789,17 +788,17 @@ it.effect(
             ftpFallback: "off",
           });
           expect(ssh.connections()).toBe(1);
-          router.ftp.port = String(empty.port);
-          yield* snapshots.start(scope, "owner");
-          expect(yield* snapshots.settled(scope)).toMatchObject({
-            failure: { stage: "check", reason: "not-found" },
-          });
-          router.ftp.port = String(garbage.port);
-          yield* snapshots.start(scope, "owner");
-          expect(yield* snapshots.settled(scope)).toMatchObject({
-            failure: { stage: "check", reason: "corrupt" },
-          });
-          expect(ssh.connections()).toBe(1);
+          for (const [index, fallback] of [empty, cut].entries()) {
+            router.ftp.port = String(fallback.port);
+            yield* snapshots.start(scope, "owner");
+            expect(yield* snapshots.settled(scope)).toMatchObject({
+              outcome: "accepted",
+              failure: null,
+              transport: "sftp",
+              ftpFallback: "failed",
+            });
+            expect(ssh.connections()).toBe(index + 2);
+          }
         }),
       );
     }).pipe(Effect.scoped, Effect.provide(base)),

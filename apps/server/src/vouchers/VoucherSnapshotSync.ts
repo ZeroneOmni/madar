@@ -37,13 +37,11 @@ export class CopyFailure extends Schema.TaggedError<CopyFailure>()("CopyFailure"
 class Cancelled extends Schema.TaggedError<Cancelled>()("Cancelled", {}) {}
 /** Nothing accepted FTP connections, so the copy reports FTP as off rather than failed. */
 class FtpRefused extends Schema.TaggedError<FtpRefused>()("FtpRefused", {}) {}
-/** FTP failures that SFTP would meet too, so the copy fails without trying it. */
-const DEFINITIVE: ReadonlySet<CopyFailure["reason"]> = new Set([
-  "too-large",
-  "not-found",
-  "corrupt",
-  "storage",
-]);
+/**
+ * FTP failures that SFTP would meet too, so the copy fails without trying it. Not a missing or
+ * corrupt file: FTP answers 550 for denied paths too, and a header cut short looks corrupt.
+ */
+const DEFINITIVE: ReadonlySet<CopyFailure["reason"]> = new Set(["too-large", "storage"]);
 
 /** Timing of automatic copies. Manual copies skip the cooldown and the backoff. */
 const SNAPSHOT_TIMING = {

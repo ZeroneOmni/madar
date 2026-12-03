@@ -8,6 +8,10 @@ export async function ftpFixture(
   options: {
     /** Refuses PASV, as a server whose passive mode is blocked or missing. */
     passive?: boolean;
+    /** Answers PASV with this reply instead of a working port. */
+    passiveReply?: string;
+    /** Answers SIZE with this many more bytes than the file has. */
+    sizeSurplus?: number;
     /** Sends only this many bytes of each file, then drops the data connection. */
     cutAfter?: number;
     /** Leaves each data connection open after the file, so every transfer ends by the client. */
@@ -57,7 +61,7 @@ export async function ftpFixture(
       if (verb === "SIZE" || verb === "MDTM") {
         const file = files.get(argument);
         if (!file) return send("550 No such file");
-        if (verb === "SIZE") return send(`213 ${file.data.length}`);
+        if (verb === "SIZE") return send(`213 ${file.data.length + (options.sizeSurplus ?? 0)}`);
         const time = DateTime.formatIso(DateTime.makeUnsafe(file.mtime * 1000))
           .replace(/\D/g, "")
           .slice(0, 14);
@@ -65,6 +69,7 @@ export async function ftpFixture(
       }
       if (verb === "PASV") {
         if (options.passive === false) return send("502 Command not implemented");
+        if (options.passiveReply) return send(options.passiveReply);
         const listener = NodeNet.createServer();
         listeners.add(listener);
         data = new Promise((resolve) =>

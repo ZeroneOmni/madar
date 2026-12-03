@@ -88,21 +88,43 @@ it.live("tells a closed FTP port, a rejected login and a refused passive mode ap
   }).pipe(Effect.scoped, Effect.provide(services)),
 );
 
+it.live("refuses a line break in a command and a passive port that cannot exist", () =>
+  Effect.gen(function* () {
+    const ftp = yield* RouterFtp.RouterFtp;
+    const plain = yield* fixture();
+    // U+010A becomes a line feed once encoded as Latin-1.
+    for (const password of ["fixture\r\nDELE x", "fixtureĊDELE x"]) {
+      const login = yield* Effect.scoped(ftp.connect(input(plain.port, password))).pipe(
+        Effect.flip,
+      );
+      expect(login.reason).toBe("unsupported");
+    }
+    const server = yield* fixture({ passiveReply: "227 Entering Passive Mode (10,0,0,1,999,1)" });
+    const header = yield* Effect.scoped(
+      Effect.flatMap(ftp.connect(input(server.port)), (session) => session.head(FILE, 100)),
+    ).pipe(Effect.flip);
+    expect(header.reason).toBe("unsupported");
+  }).pipe(Effect.scoped, Effect.provide(services)),
+);
+
 it.live("fails a transfer the router cut short instead of keeping a partial file", () =>
   Effect.gen(function* () {
-    const server = yield* fixture({ cutAfter: 4096 });
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "madar-ftp-" });
     const ftp = yield* RouterFtp.RouterFtp;
-    const cut = yield* Effect.scoped(
-      Effect.flatMap(ftp.connect(input(server.port)), (session) =>
-        session.download(FILE, path.join(directory, "copy"), {
-          bytesPerSecond: null,
-          onProgress: () => Effect.void,
-        }),
-      ),
-    ).pipe(Effect.flip);
-    expect(cut.reason).toBe("network");
+    // A dropped data connection, and a completion reply after fewer bytes than SIZE promised.
+    for (const [index, options] of [{ cutAfter: 4096 }, { sizeSurplus: 1 }].entries()) {
+      const server = yield* fixture(options);
+      const cut = yield* Effect.scoped(
+        Effect.flatMap(ftp.connect(input(server.port)), (session) =>
+          session.download(FILE, path.join(directory, `copy-${index}`), {
+            bytesPerSecond: null,
+            onProgress: () => Effect.void,
+          }),
+        ),
+      ).pipe(Effect.flip);
+      expect(cut.reason).toBe("network");
+    }
   }).pipe(Effect.scoped, Effect.provide(services)),
 );

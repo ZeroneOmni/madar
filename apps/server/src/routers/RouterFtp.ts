@@ -208,7 +208,10 @@ const make = Effect.gen(function* () {
     const control = yield* open(input.host, input.port, "off");
     const reply = replies(control);
     const send = (command: string) =>
-      Effect.sync(() => control.write(`${command}\r\n`, "latin1")).pipe(Effect.andThen(reply));
+      // Latin-1 keeps only each character's low byte, so U+010A would end the line too.
+      /[\r\n]/.test(Buffer.from(command, "latin1").toString("latin1"))
+        ? Effect.fail(failure("unsupported"))
+        : Effect.sync(() => control.write(`${command}\r\n`, "latin1")).pipe(Effect.andThen(reply));
     yield* Effect.addFinalizer(() => Effect.sync(() => control.end("QUIT\r\n", "latin1")));
     yield* Effect.gen(function* () {
       const greeting = yield* reply;
@@ -223,14 +226,13 @@ const make = Effect.gen(function* () {
     /** Opens a passive data connection and starts sending `path` over it. */
     const retrieve = Effect.fnUntraced(function* (path: string) {
       const passive = yield* command("PASV");
-      const port = /(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)/.exec(passive.text);
-      if (passive.code !== 227 || !port) return yield* failure("unsupported");
+      const octets = /(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)/.exec(passive.text);
+      const [high, low] = [Number(octets?.[5]), Number(octets?.[6])];
+      // An out-of-range port would make the socket throw instead of failing.
+      if (passive.code !== 227 || !(high <= 255 && low <= 255 && high + low > 0))
+        return yield* failure("unsupported");
       // The address in the reply may be the router's private one behind NAT; the port is enough.
-      const data = yield* open(
-        control.remoteAddress ?? input.host,
-        Number(port[5]) * 256 + Number(port[6]),
-        "network",
-      );
+      const data = yield* open(control.remoteAddress ?? input.host, high * 256 + low, "network");
       const take = chunks(data);
       const started = yield* command(`RETR ${path}`);
       if (started.code === 550) return yield* failure("not-found");
@@ -313,7 +315,8 @@ const make = Effect.gen(function* () {
       }
       // Only the server's completion reply tells a whole file from a dropped connection.
       const done = yield* reply.pipe(withinStall);
-      if (done.code !== 226 && done.code !== 250) return yield* failure("network");
+      if ((done.code !== 226 && done.code !== 250) || received < info.size)
+        return yield* failure("network");
       return received;
     }, Effect.scoped);
 
